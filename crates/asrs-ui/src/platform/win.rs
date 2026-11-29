@@ -31,7 +31,7 @@ use windows::core::BOOL;
 
 pub(super) use super::fallback::*;
 use super::{MenuPath, PopupMenu, SelectMenu, WheelDelta};
-use crate::menu::{CloseHandler, ListStyle, MenuView, Placement};
+use crate::menu::{CloseHandler, MenuView, Placement};
 
 pub(super) mod dialog;
 mod menu;
