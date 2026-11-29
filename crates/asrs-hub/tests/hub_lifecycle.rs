@@ -21,13 +21,13 @@ mod js_json;
 mod live_support;
 
 use std::cell::{Cell, RefCell};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use asrs_formats::export::{ExportError, ExportOptions, Format, Output, Sampling, export};
 use asrs_formats::historical::{MainReply, MainRequest, WorkerName};
-use asrs_formats::worker::{Abort, DecodeWorker, Request, WorkerMessage, WorkerThread};
+use asrs_formats::worker::{Abort, DecodeWorker, FileData, Request, WorkerMessage, WorkerThread};
 use asrs_hub::hub::{
     ExportReply, HubFrame, HubHost, HubInterval, HubModel, HubPage, HubTimeout, HubView,
 };
@@ -366,7 +366,11 @@ impl HubHost for Host {
                     ),
                 ]);
                 let target = self.base.join(path.to_string_lossy());
-                let files = vec![std::fs::read(target).ok().map(Arc::from)];
+                let files = vec![std::fs::File::open(target).ok().and_then(|mut file| {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes).ok()?;
+                    Some(FileData::from_file(bytes, file))
+                })];
                 self.add_timer(
                     0.0,
                     Task::Main(MainReply {
