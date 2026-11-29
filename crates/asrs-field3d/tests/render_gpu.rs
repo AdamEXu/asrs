@@ -520,7 +520,9 @@ fn a_closed_device_opens_again_with_the_same_pixels() {
 
     thread.release_after(Duration::ZERO);
     thread.close_device_after(Duration::from_millis(200));
-    until("released", &|| !thread.holds_targets() && !thread.holds_models());
+    until("released", &|| {
+        !thread.holds_targets() && !thread.holds_models()
+    });
     assert!(thread.holds_device());
     until("closed", &|| !thread.holds_device());
     assert!(!thread.holds_targets() && !thread.holds_models());

@@ -63,7 +63,11 @@ impl RenderThread {
             .spawn(move || {
                 let renderer = match Renderer::new() {
                     Ok(r) => {
-                        thread_shared.state.lock().expect("render state").holds_device = true;
+                        thread_shared
+                            .state
+                            .lock()
+                            .expect("render state")
+                            .holds_device = true;
                         let info = r.adapter_info();
                         let _ = ready_tx.send(Ok(format!("{} ({:?})", info.name, info.backend)));
                         r
@@ -235,7 +239,12 @@ fn run(shared: &Shared, mut slot: Option<Renderer>, waker: &dyn Fn()) {
                     state.holds_models = false;
                     continue;
                 }
-                state = match state.release_at.into_iter().chain(state.close_device_at).min() {
+                state = match state
+                    .release_at
+                    .into_iter()
+                    .chain(state.close_device_at)
+                    .min()
+                {
                     Some(at) => {
                         let wait = at.saturating_duration_since(now);
                         shared
