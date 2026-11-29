@@ -12,14 +12,15 @@ use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ClientMessageEvent, ConfigureWindowAux,
-    ConnectionExt as _, EventMask, GrabMode, GrabStatus, Gravity, ImageFormat, KEY_PRESS_EVENT,
-    KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, MapState, PropMode,
+    ConnectionExt as _, EventMask, GrabMode, GrabStatus, Gravity, ImageFormat, InputFocus,
+    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, MapState, PropMode,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::xcb_ffi::XCBConnection;
 
 use crate::platform::displays::Displays;
+use crate::platform::probe::RootChild;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -151,6 +152,35 @@ impl X11Window {
     }
 
     /// Mapped, which a minimized window is not.
+    /// `ArgbVisualAvailable`'s condition: a compositing manager owns `_NET_WM_CM_S<screen>`.
+    pub fn is_composited(&self) -> Result<bool> {
+        let screen = (self.connection.setup().roots.iter())
+            .position(|screen| screen.root == self.root)
+            .unwrap_or(0);
+        let selection = self.atom(&format!("_NET_WM_CM_S{screen}"))?;
+        Ok(self
+            .connection
+            .get_selection_owner(selection)?
+            .reply()?
+            .owner
+            != 0)
+    }
+
+    pub fn set_window_type(&self, name: &str) -> Result<()> {
+        let property = self.atom("_NET_WM_WINDOW_TYPE")?;
+        let value = self.atom(name)?;
+        self.connection
+            .change_property32(
+                PropMode::REPLACE,
+                self.window,
+                property,
+                AtomEnum::ATOM,
+                &[value],
+            )?
+            .check()?;
+        Ok(())
+    }
+
     pub fn is_mapped(&self) -> Result<bool> {
         let attributes = self
             .connection
@@ -409,6 +439,64 @@ pub fn root_image(x: i16, y: i16, width: u16, height: u16) -> Result<Vec<u8>> {
         .iter()
         .flat_map(|[b, g, r, _]| [*r, *g, *b, 255])
         .collect())
+}
+
+/// The viewable children of the root window, bottom first.
+pub fn root_children() -> Result<Vec<RootChild>> {
+    let (connection, screen) = x11rb::connect(None)?;
+    let root = connection.setup().roots[screen].root;
+    let window_type = connection
+        .intern_atom(false, b"_NET_WM_WINDOW_TYPE")?
+        .reply()?
+        .atom;
+    let mut children = Vec::new();
+    for window in connection.query_tree(root)?.reply()?.children {
+        let Ok(attributes) = connection.get_window_attributes(window)?.reply() else {
+            continue;
+        };
+        let Ok(geometry) = connection.get_geometry(window)?.reply() else {
+            continue;
+        };
+        if attributes.map_state != MapState::VIEWABLE {
+            continue;
+        }
+        let atoms = connection
+            .get_property(false, window, window_type, AtomEnum::ATOM, 0, 16)?
+            .reply()?;
+        let mut types = Vec::new();
+        for atom in atoms.value32().into_iter().flatten() {
+            let name = connection.get_atom_name(atom)?.reply()?.name;
+            types.push(String::from_utf8_lossy(&name).into_owned());
+        }
+        let (x, y) = (i32::from(geometry.x), i32::from(geometry.y));
+        children.push(RootChild {
+            number: window,
+            rect: [
+                x,
+                y,
+                x + i32::from(geometry.width),
+                y + i32::from(geometry.height),
+            ],
+            override_redirect: attributes.override_redirect,
+            types,
+        });
+    }
+    Ok(children)
+}
+
+/// The window with the keyboard focus.
+pub fn input_focus() -> Result<u32> {
+    let (connection, _) = x11rb::connect(None)?;
+    Ok(connection.get_input_focus()?.reply()?.focus)
+}
+
+/// Gives a window the keyboard focus, as a window manager does when it activates one.
+pub fn set_input_focus(window: u32) -> Result<()> {
+    let (connection, _) = x11rb::connect(None)?;
+    connection
+        .set_input_focus(InputFocus::PARENT, window, CURRENT_TIME)?
+        .check()?;
+    Ok(())
 }
 
 /// Presses the keys the keysyms are on in turn, then releases them.

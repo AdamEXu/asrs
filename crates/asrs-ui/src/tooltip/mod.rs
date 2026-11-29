@@ -97,8 +97,8 @@ struct WindowTooltips {
     given: Vec<String>,
 }
 
-/// Holds the observers of a window's activation, its keys and its end.
-struct Activation(#[allow(dead_code)] [Subscription; 2]);
+/// Holds the observers of a window's activation and its end.
+struct Activation(#[allow(dead_code)] Subscription);
 
 /// A tooltip [`Host::Aura`] shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -329,11 +329,6 @@ fn listen(window: &mut Window, cx: &mut App) {
             })
             .detach();
             let this = window.window_handle();
-            let keys = cx.intercept_keystrokes(move |_, window, cx| {
-                if window.window_handle() == this {
-                    control(window, cx, aura::Controller::reset);
-                }
-            });
             let end = cx.on_window_closed(move |cx, closed| {
                 if closed == this.window_id() {
                     let closed = cx.default_global::<Tooltips>().0.remove(&closed);
@@ -342,9 +337,10 @@ fn listen(window: &mut Window, cx: &mut App) {
                     }
                 }
             });
-            Activation([keys, end])
+            Activation(end)
         });
         state(window, cx, |state| state.activation = Some(activation));
+        window.on_key_press(|window, cx| control(window, cx, aura::Controller::reset));
     }
     window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture {

@@ -26,9 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMenuItemCount, GetMenuItemInfoW, GetWindowLongPtrW, GetWindowThreadProcessId, HMENU,
     IsWindowVisible, MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED, MFT_SEPARATOR, MIIM_BITMAP,
     MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MINMAXINFO, PEN_MASK_PRESSURE,
-    PT_PEN, PT_TOUCH, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SendMessageW, SetCursorPos, ShowWindow,
-    TOUCH_MASK_CONTACTAREA, USER_DEFAULT_SCREEN_DPI, WM_DPICHANGED, WM_GETMINMAXINFO, WM_SIZING,
-    WS_EX_TOPMOST,
+    PT_PEN, PT_TOUCH, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SendMessageW, SetCursorPos,
+    SetForegroundWindow, ShowWindow, TOUCH_MASK_CONTACTAREA, USER_DEFAULT_SCREEN_DPI,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_SIZING, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, PWSTR, w};
 
@@ -261,6 +261,11 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
 pub fn warp_cursor(x: f64, y: f64) {
     // SAFETY: no preconditions.
     unsafe { SetCursorPos(x as i32, y as i32) }.ok();
+}
+
+pub fn set_foreground_window(number: u32) -> bool {
+    // SAFETY: no preconditions; a closed window fails the call.
+    unsafe { SetForegroundWindow(handle(number)) }.as_bool()
 }
 
 pub fn foreground_window() -> Option<u32> {

@@ -319,10 +319,16 @@ pub fn cursor_location() -> (f64, f64) {
     imp::probe::cursor_location()
 }
 
-/// The handle of the window that has the activation.
-#[cfg(windows)]
+/// The handle of the window that has the activation, on X11 the keyboard focus.
+#[cfg(any(windows, target_os = "linux"))]
 pub fn foreground_window() -> Option<u32> {
     imp::probe::foreground_window()
+}
+
+/// Brings another process's window to the foreground, which the foreground process may do.
+#[cfg(windows)]
+pub fn set_foreground_window(number: u32) -> bool {
+    imp::probe::set_foreground_window(number)
 }
 
 pub fn warp_cursor(x: f64, y: f64) {
@@ -524,6 +530,29 @@ pub struct TopLevel {
 #[cfg(windows)]
 pub fn top_levels(process: u32) -> Vec<TopLevel> {
     imp::probe::top_levels(process)
+}
+
+/// A viewable child of the X11 root window: its id, its box in device px as `[left, top, right,
+/// bottom]`, whether it is override-redirect, and the names of its `_NET_WM_WINDOW_TYPE`.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootChild {
+    pub number: u32,
+    pub rect: [i32; 4],
+    pub override_redirect: bool,
+    pub types: Vec<String>,
+}
+
+/// Gives the X11 window with this id the keyboard focus, where no window manager does.
+#[cfg(target_os = "linux")]
+pub fn focus_window(number: u32) -> bool {
+    imp::probe::focus_window(number)
+}
+
+/// The viewable children of the X11 root window, bottom first.
+#[cfg(target_os = "linux")]
+pub fn root_children() -> Vec<RootChild> {
+    imp::probe::root_children()
 }
 
 /// Electron's `minimize`, `maximize`, `unmaximize` or `restore` of the window with this handle.

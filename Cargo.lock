@@ -585,6 +585,7 @@ dependencies = [
  "icu_properties 1.4.3",
  "image",
  "lb-wry",
+ "libloading",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",

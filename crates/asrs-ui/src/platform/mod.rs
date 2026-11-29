@@ -549,6 +549,34 @@ pub(crate) fn set_tooltip(window: &Window, text: &str) {
     imp::set_tooltip(window, text);
 }
 
+/// The font and colours, `0xRRGGBBAA`, a GTK theme gives Chromium's tooltips on Linux.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TooltipStyle {
+    pub font_pixels: f32,
+    pub font_weight: f32,
+    pub italic: bool,
+    pub background: u32,
+    pub foreground: u32,
+}
+
+/// The GTK theme's tooltip, where GTK is the platform's theme and can be loaded.
+pub(crate) fn tooltip_style(window: &Window) -> Option<TooltipStyle> {
+    #[cfg(target_os = "linux")]
+    return imp::tooltip_style(window);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+/// Finishes a tooltip's window.
+pub(crate) fn tooltip_window_opened(window: &Window) {
+    #[cfg(target_os = "linux")]
+    imp::tooltip_window_opened(window);
+    let _ = window;
+}
+
 /// Has a popup take neither the pointer nor the activation on Windows; on Linux it takes the
 /// pointer, as Chromium's does, and cannot be activated.
 pub(crate) fn ignore_input(window: &Window) {

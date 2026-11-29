@@ -16,6 +16,7 @@ pub(super) use super::fallback::*;
 use super::{MenuPath, PIXELS_PER_WHEEL_TICK, PopupMenu, SelectMenu, WheelDelta};
 use crate::menu::{CloseHandler, ListStyle, MenuView, Placement};
 
+mod gtk;
 pub(super) mod probe;
 pub(super) mod window;
 pub(super) mod x11;
@@ -48,6 +49,40 @@ fn handle_of(window: &Window) -> AnyWindowHandle {
 fn is_wayland(window: &Window) -> bool {
     HasWindowHandle::window_handle(window)
         .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
+}
+
+/// What GTK gives Chromium's tooltips, where it can be loaded. Their widget is translucent, which
+/// X11 shows only under a compositing manager: without one its window has no alpha and the
+/// background shows as if over black.
+pub(super) fn tooltip_style(window: &Window) -> Option<super::TooltipStyle> {
+    let wayland = is_wayland(window);
+    let theme = gtk::theme(wayland)?;
+    let composited =
+        wayland || X11Window::of(window).is_some_and(|x11| x11.is_composited().unwrap_or(false));
+    let background = theme.tooltip_background;
+    let background = if composited {
+        background
+    } else {
+        let alpha = background & 0xff;
+        let [r, g, b, _] = background
+            .to_be_bytes()
+            .map(|c| (u32::from(c) * alpha + 127) / 255);
+        r << 24 | g << 16 | b << 8 | 0xff
+    };
+    Some(super::TooltipStyle {
+        font_pixels: theme.font_pixels,
+        font_weight: theme.font_weight,
+        italic: theme.italic,
+        background,
+        foreground: theme.tooltip_foreground,
+    })
+}
+
+/// Gives an X11 tooltip window Chromium's `_NET_WM_WINDOW_TYPE`.
+pub(super) fn tooltip_window_opened(window: &Window) {
+    if let Some(x11) = X11Window::of(window) {
+        x11.set_window_type("_NET_WM_WINDOW_TYPE_TOOLTIP").ok();
+    }
 }
 
 /// Chromium reads X11 scroll valuators as 120 px a notch and GPUI as 3 lines a notch, fractions

@@ -16,8 +16,9 @@ use asrs_model::selection::SelectionMode;
 use asrs_parity::vectors;
 use asrs_ui::capture::HeadlessCapture;
 use asrs_ui::gpui::{
-    Bounds, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, point, px,
+    Bounds, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, point,
+    px,
 };
 use asrs_ui::text::TextSystem;
 use asrs_ui::tooltip::{self, ForcedHost, Host, Shown};
@@ -228,6 +229,16 @@ fn aura(headless: &mut HeadlessCapture) {
         .expect("window");
     page.headless.context().run_until_parked();
     assert_eq!(page.shown(), None, "a key hides it");
+
+    page.show(&play);
+    page.dispatch(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+        modifiers: Modifiers::shift(),
+        ..ModifiersChangedEvent::default()
+    }));
+    assert_eq!(page.shown(), None, "a modifier key on its own hides it");
+    page.dispatch(PlatformInput::ModifiersChanged(
+        ModifiersChangedEvent::default(),
+    ));
 
     let at = page.show(&play);
     page.dispatch(PlatformInput::MouseExited(MouseExitEvent::default()));
