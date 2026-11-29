@@ -1345,6 +1345,7 @@ pub struct Window {
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     focus_visibility: FocusVisibility,
+    key_press_listeners: Vec<Box<dyn FnMut(&mut Window, &mut App)>>,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2466,6 +2467,7 @@ impl Window {
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
             focus_visibility: FocusVisibility::default(),
+            key_press_listeners: Vec::new(),
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -3745,6 +3747,12 @@ impl Window {
     /// focus did not come from a press, or a key without Control, Alt or Cmd came since.
     pub fn focus_visible(&self) -> bool {
         self.focus_visibility.visible()
+    }
+
+    /// Calls `listener` before each key press in the window is dispatched, a modifier key's on
+    /// its own included, for as long as the window is open.
+    pub fn on_key_press(&mut self, listener: impl FnMut(&mut Window, &mut App) + 'static) {
+        self.key_press_listeners.push(Box::new(listener));
     }
 
     /// Returns whether the last input event came from a touch screen.
@@ -5986,6 +5994,27 @@ impl Window {
             .begin(&event, self.modifiers, self.capslock);
         if self.last_input_modality != old_modality || self.focus_visible() != was_focus_visible {
             self.refresh();
+        }
+        let key_pressed = match &event {
+            PlatformInput::KeyDown(_) => true,
+            PlatformInput::ModifiersChanged(event) => {
+                let (now, held) = (event.modifiers, self.modifiers);
+                now.control && !held.control
+                    || now.alt && !held.alt
+                    || now.shift && !held.shift
+                    || now.platform && !held.platform
+                    || now.function && !held.function
+                    || event.capslock != self.capslock
+            }
+            _ => false,
+        };
+        if key_pressed && !self.key_press_listeners.is_empty() {
+            let mut listeners = mem::take(&mut self.key_press_listeners);
+            for listener in &mut listeners {
+                listener(self, cx);
+            }
+            listeners.append(&mut self.key_press_listeners);
+            self.key_press_listeners = listeners;
         }
 
         // Handlers may set this to false by calling `stop_propagation`.

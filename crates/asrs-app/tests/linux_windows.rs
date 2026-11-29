@@ -3,12 +3,12 @@
 //! The Linux window and menu checks on a real X11 display, beside the oracle's Electron: the
 //! content size and `WM_NORMAL_HINTS` of every window `main.ts` opens, the always-on-top state,
 //! satellites' aspect ratio hints, `isVisible()`, wheel notches as Chromium's DOM events carry
-//! them, and the drawn menus driven by real pointer and key events.
+//! them, the drawn menus driven by real pointer and key events, and tooltips beside Electron's.
 //!
 //! Needs a display with a window manager and the oracle's Electron (`ASRS_ELECTRON` or
 //! `cargo xtask oracle setup`); skipped under `ASRS_CI=1`, off Linux, and on Wayland. It moves the
-//! pointer. `ASRS_LINUX_WINDOWS_ONLY=list-look` runs the select lists' pixel checks alone, and
-//! `ASRS_LIST_DUMP=<dir>` writes both sides' lists there.
+//! pointer. `ASRS_LINUX_WINDOWS_ONLY=list-look` runs the select lists' pixel checks alone,
+//! `tooltips` the tooltips', and `ASRS_LIST_DUMP=<dir>` writes both sides' lists there.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write as _};
@@ -26,12 +26,13 @@ use asrs_parity::vectors;
 use asrs_services::window_manager::{OptionValue, Platform, WindowOptions};
 use asrs_ui::gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, Context, Entity, InteractiveElement, IntoElement,
-    Render, ScrollEvent, Styled, Window, div,
+    Render, ScrollEvent, Styled, Window, div, rgb,
 };
-use asrs_ui::platform::probe::{self, MouseAction, WheelSample};
+use asrs_ui::platform::probe::{self, MouseAction, RootChild, WheelSample, WindowImage};
 use asrs_ui::platform::{
     self, MenuPath, PopupEntry, PopupMenu, SelectMenu, SelectMenuItem, SelectMenuItemKind,
 };
+use asrs_ui::tooltip;
 
 #[path = "support/list_look.rs"]
 mod list_look;
@@ -111,6 +112,16 @@ app.whenReady().then(() => {
       list.destroy();
       await wait(300);
       out("closeSelect");
+    } else if (request.op === "tooltip") {
+      win = new BrowserWindow({ x: 300, y: 300, width: 400, height: 300, show: false });
+      win.setMenu(null);
+      win.once("ready-to-show", () => win.show());
+      const page = "<body style='margin:0'><div title='" + request.title + "' style='height:100vh'></div>";
+      await win.loadURL("data:text/html," + encodeURIComponent(page));
+      await wait(900);
+      win.focus();
+      await wait(600);
+      out("tooltip " + JSON.stringify([id(win), ...Object.values(win.getContentBounds())]));
     } else if (request.op === "close") {
       win.destroy();
       await wait(300);
@@ -935,6 +946,215 @@ async fn list_look(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) 
     }
 }
 
+const TOOLTIP_TITLE: &str = "Close tab";
+const SHIFT: u32 = 0xffe1;
+
+struct Titled;
+
+impl Render for Titled {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        tooltip::titled(TOOLTIP_TITLE, div().size_full().bg(rgb(0x000000)))
+    }
+}
+
+/// Moves the pointer from left of a window's content into its middle, as a hover does.
+async fn hover(cx: &mut AsyncApp, [left, top, width, height]: [f64; 4]) -> (f64, f64) {
+    let at = ((left + width / 2.0).round(), (top + height / 2.0).round());
+    let start = left - 40.0;
+    for step in 0..=10 {
+        let x = start + (at.0 - start) * f64::from(step) / 10.0;
+        probe::post_mouse(MouseAction::Drag, x.round(), at.1);
+        sleep(cx, 40).await;
+    }
+    at
+}
+
+fn new_child(before: &[RootChild]) -> Option<RootChild> {
+    probe::root_children()
+        .into_iter()
+        .find(|w| before.iter().all(|b| b.number != w.number))
+}
+
+async fn wait_for_child(cx: &mut AsyncApp, before: &[RootChild]) -> Option<RootChild> {
+    for _ in 0..80 {
+        if let Some(found) = new_child(before) {
+            return Some(found);
+        }
+        sleep(cx, 50).await;
+    }
+    None
+}
+
+/// A hovered window's tooltip: its window, its pixels once it has settled, the window with the
+/// keyboard focus while it shows, and whether a tooltip shows after a Shift press, after the
+/// pointer then moves on in the window, and after the pointer leaves the window.
+struct Seen {
+    tip: RootChild,
+    image: Option<WindowImage>,
+    focus: Option<u32>,
+    after: [bool; 3],
+}
+
+async fn seen(
+    cx: &mut AsyncApp,
+    before: &[RootChild],
+    tip: RootChild,
+    (x, y): (f64, f64),
+    left: f64,
+) -> Seen {
+    sleep(cx, 400).await;
+    let [l, t, r, b] = tip.rect;
+    let image = probe::screen_image(l, t, r - l, b - t);
+    let focus = probe::foreground_window();
+    probe::post_keys(&[SHIFT]);
+    sleep(cx, 700).await;
+    let key = new_child(before).is_some();
+    probe::post_mouse(MouseAction::Drag, x + 3.0, y);
+    sleep(cx, 1500).await;
+    let moved = new_child(before).is_some();
+    let out = left - 30.0;
+    for step in 1..=5 {
+        let at = x + 3.0 + (out - x - 3.0) * f64::from(step) / 5.0;
+        probe::post_mouse(MouseAction::Drag, at.round(), y);
+        sleep(cx, 40).await;
+    }
+    sleep(cx, 700).await;
+    let gone = new_child(before).is_some();
+    Seen {
+        tip,
+        image,
+        focus,
+        after: [key, moved, gone],
+    }
+}
+
+fn write_ppm(dir: &std::path::Path, name: &str, image: &WindowImage) {
+    let mut ppm = format!("P6 {} {} 255\n", image.width, image.height).into_bytes();
+    for pixel in image.rgba.as_chunks::<4>().0 {
+        ppm.extend(&pixel[..3]);
+    }
+    std::fs::write(dir.join(format!("{name}.ppm")), ppm).expect("ppm");
+}
+
+/// `TooltipAura` beside Electron's on X11: an override-redirect window of Electron's types, size
+/// and place, in Electron's pixels, that leaves the focus where it was and goes away when
+/// Electron's does.
+async fn tooltips(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
+    probe::post_mouse(MouseAction::Drag, 2800.0, 1700.0);
+    sleep(cx, 300).await;
+    let request = format!(r#"{{"op":"tooltip","title":"{TOOLTIP_TITLE}"}}"#);
+    let opened = electron.numbers(cx, &request, "tooltip ").await;
+    let electron_window = opened[0] as u32;
+    let scale = scale();
+    let client = [opened[1], opened[2], opened[3], opened[4]].map(|v| v * scale);
+    let before = probe::root_children();
+    let pointer = hover(cx, client).await;
+    let theirs = match wait_for_child(cx, &before).await {
+        Some(tip) => Some(seen(cx, &before, tip, pointer, client[0]).await),
+        None => None,
+    };
+    electron.request(cx, r#"{"op":"close"}"#, "closed").await;
+    let Some(theirs) = theirs else {
+        report.check("Electron shows a tooltip", false, "");
+        return;
+    };
+    let rect = Rect {
+        x: 300.0,
+        y: 300.0,
+        width: 400.0,
+        height: 300.0,
+    };
+    let opened = cx.update(|cx| {
+        windows::open_satellite(cx, "t", SatellitePlacement::Saved(rect), |_, cx| {
+            cx.new(|_| Titled)
+        })
+    });
+    let id = opened.expect("open window").0;
+    let handle = handle_of(cx, id);
+    sleep(cx, 1200).await;
+    with_window(cx, handle, |w| w.activate_window());
+    sleep(cx, 800).await;
+    let number = with_window(cx, handle, |w| probe::window_number(w)).expect("window id");
+    let bounds = with_window(cx, handle, |w| platform::window_bounds(w)).expect("bounds");
+    let client = [bounds.0, bounds.1, bounds.2, bounds.3].map(|v| v * scale);
+    let before = probe::root_children();
+    let ours_pointer = hover(cx, client).await;
+    let ours = match wait_for_child(cx, &before).await {
+        Some(tip) => Some(seen(cx, &before, tip, ours_pointer, client[0]).await),
+        None => None,
+    };
+    cx.update(|cx| windows::close(cx, id));
+    sleep(cx, 400).await;
+    let Some(ours) = ours else {
+        report.check("asrs shows a tooltip", false, "");
+        return;
+    };
+    let size = |r: [i32; 4]| (r[2] - r[0], r[3] - r[1]);
+    let offset = |r: [i32; 4], (x, y): (f64, f64)| (r[0] - x as i32, r[1] - y as i32);
+    let (mine, other) = (&ours.tip, &theirs.tip);
+    report.check(
+        "tooltip: an override-redirect window of Electron's types",
+        mine.override_redirect == other.override_redirect && mine.types == other.types,
+        format!(
+            "override-redirect {} with {:?}, Electron's {} with {:?}",
+            mine.override_redirect, mine.types, other.override_redirect, other.types
+        ),
+    );
+    report.check(
+        "tooltip: Electron's size",
+        size(mine.rect) == size(other.rect),
+        format!("{:?}, Electron's {:?}", size(mine.rect), size(other.rect)),
+    );
+    report.check(
+        "tooltip: as far from the pointer as Electron's",
+        offset(mine.rect, ours_pointer) == offset(other.rect, pointer),
+        format!(
+            "{:?}, Electron's {:?}",
+            offset(mine.rect, ours_pointer),
+            offset(other.rect, pointer)
+        ),
+    );
+    report.check(
+        "tooltip: leaves the focus where it was, as Electron's",
+        ours.focus == Some(number) && theirs.focus == Some(electron_window),
+        format!(
+            "{:?} of {number}, Electron's {:?} of {electron_window}",
+            ours.focus, theirs.focus
+        ),
+    );
+    report.check(
+        "tooltip: shows after Shift, a move and leaving as Electron's",
+        ours.after == theirs.after,
+        format!("{:?}, Electron's {:?}", ours.after, theirs.after),
+    );
+    let (Some(a), Some(b)) = (&ours.image, &theirs.image) else {
+        report.check("tooltip: both captured", false, "");
+        return;
+    };
+    let same_size = (a.width, a.height) == (b.width, b.height);
+    let differ = |level: u8| {
+        (a.rgba.as_chunks::<4>().0.iter())
+            .zip(b.rgba.as_chunks::<4>().0)
+            .filter(|(p, q)| (0..3).any(|c| p[c].abs_diff(q[c]) > level))
+            .count()
+    };
+    let (any, far) = (differ(0), differ(32));
+    if !same_size || any > 0 {
+        let dir = std::env::temp_dir().join("asrs-tooltips");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        write_ppm(&dir, "ours", a);
+        write_ppm(&dir, "electron", b);
+    }
+    report.check(
+        "tooltip: Electron's pixels",
+        same_size && any == 0,
+        format!(
+            "{any} of {} pixels differ, {far} by more than 32",
+            a.width * a.height
+        ),
+    );
+}
+
 fn set_screens(port: &std::ffi::OsStr, screens: &[String]) -> bool {
     Command::new(vectors::workspace_root().join("xtask/hosts/linux/screens.py"))
         .arg(port)
@@ -969,8 +1189,14 @@ fn main() {
                 .expect("hub")
                 .0;
             sleep(cx, 1000).await;
-            list_look(cx, &electron, &mut report).await;
-            if std::env::var("ASRS_LINUX_WINDOWS_ONLY").as_deref() != Ok("list-look") {
+            let only = std::env::var("ASRS_LINUX_WINDOWS_ONLY").ok();
+            if only.as_deref() != Some("tooltips") {
+                list_look(cx, &electron, &mut report).await;
+            }
+            if only.as_deref() != Some("list-look") {
+                tooltips(cx, &electron, &mut report).await;
+            }
+            if only.is_none() {
                 menus(cx, &mut report, hub).await;
                 lists(cx, &mut report, hub).await;
                 accelerators(cx, &mut report, hub).await;

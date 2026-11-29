@@ -772,7 +772,7 @@ diff --git a/src/window.rs b/src/window.rs
          self.focus = None;
  
          #[cfg(any(test, feature = "test-support"))]
-@@ -1214,8 +1218,65 @@
+@@ -1214,6 +1218,63 @@
      Mouse,
      Keyboard,
      Touch,
@@ -793,8 +793,8 @@ diff --git a/src/window.rs b/src/window.rs
 +    Script,
 +    Press,
 +    Tab,
- }
- 
++}
++
 +impl FocusVisibility {
 +    fn begin(&mut self, event: &PlatformInput, held: Modifiers, capslock: Capslock) {
 +        let keyboard = match event {
@@ -833,28 +833,28 @@ diff --git a/src/window.rs b/src/window.rs
 +    fn visible(&self) -> bool {
 +        self.had_keyboard_event || !self.last_focus_from_mouse
 +    }
-+}
-+
+ }
+ 
  /// Holds the state for a specific window.
- pub struct Window {
-     pub(crate) handle: AnyWindowHandle,
-@@ -1283,6 +1344,7 @@
+@@ -1283,6 +1344,8 @@
      #[cfg(feature = "profiler")]
      pub(crate) window_profiler: profiler::WindowProfiler,
      last_input_modality: InputModality,
 +    focus_visibility: FocusVisibility,
++    key_press_listeners: Vec<Box<dyn FnMut(&mut Window, &mut App)>>,
      touch_gestures: TouchGestureRecognizer,
      touch_prediction_enabled: bool,
      long_press_timer: Option<Task<()>>,
-@@ -2403,6 +2465,7 @@
+@@ -2403,6 +2466,8 @@
              #[cfg(feature = "profiler")]
              window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
              last_input_modality: InputModality::Mouse,
 +            focus_visibility: FocusVisibility::default(),
++            key_press_listeners: Vec::new(),
              touch_gestures: TouchGestureRecognizer::new(
                  cx.platform
                      .gestures()
-@@ -2624,6 +2687,7 @@
+@@ -2624,6 +2689,7 @@
          }
  
          self.focus = Some(handle.id);
@@ -862,7 +862,7 @@ diff --git a/src/window.rs b/src/window.rs
          self.focus_generation = self.focus_generation.wrapping_add(1);
          self.clear_pending_keystrokes(cx);
  
-@@ -2639,6 +2703,7 @@
+@@ -2639,6 +2705,7 @@
          }
  
          if self.focus.is_some() {
@@ -870,7 +870,7 @@ diff --git a/src/window.rs b/src/window.rs
              self.focus_generation = self.focus_generation.wrapping_add(1);
          }
          self.focus = None;
-@@ -2671,8 +2736,30 @@
+@@ -2671,6 +2738,28 @@
          if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
              self.focus(&handle, cx)
          }
@@ -891,22 +891,18 @@ diff --git a/src/window.rs b/src/window.rs
 +    /// what has the focus. Called while the frame is prepainted.
 +    pub fn set_focus_bounds(&mut self, handle: &FocusHandle, bounds: Bounds<Pixels>) {
 +        self.next_frame.focus_bounds.insert(handle.id, bounds);
-     }
- 
++    }
++
 +    /// What the frame being drawn has painted so far.
 +    pub fn painted_scene(&self) -> &Scene {
 +        &self.next_frame.scene
-+    }
-+
+     }
+ 
      /// Accessor for the text system.
-     pub fn text_system(&self) -> &Rc<WindowTextSystem> {
-         &self.text_system
-@@ -2925,6 +3012,16 @@
-         // Next-frame callbacks create frame demand without dirtying the
-         // window, so the platform's frame source must be woken explicitly.
+@@ -2927,6 +3016,16 @@
          self.invalidator.wake_platform();
-+    }
-+
+     }
+ 
 +    /// Whether the window's next frame will draw it.
 +    pub fn is_dirty(&self) -> bool {
 +        self.invalidator.is_dirty()
@@ -915,10 +911,12 @@ diff --git a/src/window.rs b/src/window.rs
 +    /// Whether callbacks scheduled via [`Self::on_next_frame`] are waiting.
 +    pub fn has_next_frame_callbacks(&self) -> bool {
 +        !self.next_frame_callbacks.borrow().is_empty()
-     }
- 
++    }
++
      /// Schedule a frame to be drawn on the next animation frame.
-@@ -3414,7 +3511,7 @@
+     ///
+     /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
+@@ -3414,7 +3513,7 @@
      #[inline]
      pub fn pixel_snap_f64(&self, value: f64) -> f64 {
          let scale_factor = f64::from(self.scale_factor());
@@ -927,7 +925,7 @@ diff --git a/src/window.rs b/src/window.rs
      }
  
      /// Snaps a bounds' origin and size to the nearest device pixel.
-@@ -3644,6 +3741,12 @@
+@@ -3644,6 +3743,18 @@
          self.last_input_modality == InputModality::Keyboard
      }
  
@@ -937,10 +935,16 @@ diff --git a/src/window.rs b/src/window.rs
 +        self.focus_visibility.visible()
 +    }
 +
++    /// Calls `listener` before each key press in the window is dispatched, a modifier key's on
++    /// its own included, for as long as the window is open.
++    pub fn on_key_press(&mut self, listener: impl FnMut(&mut Window, &mut App) + 'static) {
++        self.key_press_listeners.push(Box::new(listener));
++    }
++
      /// Returns whether the last input event came from a touch screen.
      pub fn last_input_was_touch(&self) -> bool {
          self.last_input_modality == InputModality::Touch
-@@ -4458,7 +4561,8 @@
+@@ -4458,7 +4569,8 @@
          result
      }
  
@@ -950,7 +954,7 @@ diff --git a/src/window.rs b/src/window.rs
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -4551,7 +4655,7 @@
+@@ -4551,7 +4663,7 @@
      /// Obtain the current element opacity. This method should only be called during the
      /// prepaint phase of element drawing.
      #[inline]
@@ -959,7 +963,7 @@ diff --git a/src/window.rs b/src/window.rs
          self.invalidator.debug_assert_paint_or_prepaint();
          self.element_opacity
      }
-@@ -5877,7 +5981,10 @@
+@@ -5877,9 +5989,33 @@
              PlatformInput::Touch(_) => InputModality::Touch,
              _ => self.last_input_modality,
          };
@@ -970,8 +974,31 @@ diff --git a/src/window.rs b/src/window.rs
 +        if self.last_input_modality != old_modality || self.focus_visible() != was_focus_visible {
              self.refresh();
          }
++        let key_pressed = match &event {
++            PlatformInput::KeyDown(_) => true,
++            PlatformInput::ModifiersChanged(event) => {
++                let (now, held) = (event.modifiers, self.modifiers);
++                now.control && !held.control
++                    || now.alt && !held.alt
++                    || now.shift && !held.shift
++                    || now.platform && !held.platform
++                    || now.function && !held.function
++                    || event.capslock != self.capslock
++            }
++            _ => false,
++        };
++        if key_pressed && !self.key_press_listeners.is_empty() {
++            let mut listeners = mem::take(&mut self.key_press_listeners);
++            for listener in &mut listeners {
++                listener(self, cx);
++            }
++            listeners.append(&mut self.key_press_listeners);
++            self.key_press_listeners = listeners;
++        }
  
-@@ -6008,6 +6115,7 @@
+         // Handlers may set this to false by calling `stop_propagation`.
+         cx.propagate_event = true;
+@@ -6008,6 +6144,7 @@
          } else if let Some(touch_event) = event.touch_event() {
              self.dispatch_touch_event(touch_event, cx);
          }
@@ -979,7 +1006,7 @@ diff --git a/src/window.rs b/src/window.rs
          if let PlatformInput::LongPress(long_press) = &event {
              match long_press.phase {
                  crate::TouchPhase::Started if !self.default_prevented => {
-@@ -6089,6 +6197,7 @@
+@@ -6089,6 +6226,7 @@
          if !self.touch_prediction_enabled {
              event.predicted_position = None;
          }
@@ -987,10 +1014,11 @@ diff --git a/src/window.rs b/src/window.rs
          let recognized_gestures = self.touch_gestures.handle_event(&event);
          if event.phase == crate::TouchPhase::Started
              && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
-@@ -6133,6 +6242,15 @@
+@@ -6132,6 +6270,15 @@
+             }
              RecognizedTouchGesture::Tap { down, up } => {
                  self.mouse_position = up.position;
-                 cx.propagate_event = true;
++                cx.propagate_event = true;
 +                self.dispatch_mouse_event(
 +                    &MouseMoveEvent {
 +                        position: up.position,
@@ -999,11 +1027,10 @@ diff --git a/src/window.rs b/src/window.rs
 +                    },
 +                    cx,
 +                );
-+                cx.propagate_event = true;
+                 cx.propagate_event = true;
                  self.dispatch_mouse_event(&down, cx);
                  cx.propagate_event = true;
-                 self.dispatch_mouse_event(&up, cx);
-@@ -10322,6 +10440,7 @@
+@@ -10322,6 +10469,7 @@
                          position: point(px(x), px(0.)),
                          predicted_position: None,
                          force: None,
