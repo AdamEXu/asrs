@@ -94,9 +94,9 @@ impl Host {
             return error("oracle: conversion unavailable");
         }
         let files = if ends(".dslog") {
-            vec![Some(data), None]
+            vec![Some(data.into()), None]
         } else {
-            vec![Some(data)]
+            vec![Some(data.into())]
         };
         MainReply {
             uuid,
@@ -119,10 +119,9 @@ impl SourceHost for Host {
                     ("name", Value::string("historical-start")),
                     ("path", string_value(&path)),
                 ]));
-                let files = historical_start::read_files(&path.to_string_lossy());
                 MainReply {
                     uuid,
-                    files: files.into_iter().map(|f| f.map(Arc::from)).collect(),
+                    files: historical_start::read_files(&path.to_string_lossy()),
                     error: None,
                 }
             }

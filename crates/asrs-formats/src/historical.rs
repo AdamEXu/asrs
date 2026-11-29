@@ -28,7 +28,7 @@ use crate::csv::CsvWorker;
 use crate::dslog::DsLogWorker;
 use crate::rlog::RlogWorker;
 use crate::roadrunner::RoadRunnerWorker;
-use crate::worker::{Abort, DecodeWorker, Request, Response};
+use crate::worker::{Abort, DecodeWorker, FileData, Request, Response};
 use crate::wpilog_worker::WpilogWorker;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +131,7 @@ pub enum MainRequest {
 #[derive(Clone)]
 pub struct MainReply {
     pub uuid: String,
-    pub files: Vec<Option<Arc<[u8]>>>,
+    pub files: Vec<Option<FileData>>,
     pub error: Option<JsString>,
 }
 
@@ -415,7 +415,7 @@ impl HistoricalDataSource {
             Task::RawData(data) => {
                 let reply = MainReply {
                     uuid: source.uuid.clone(),
-                    files: vec![Some(data)],
+                    files: vec![Some(data.into())],
                     error: None,
                 };
                 source.handle_main_message(&reply, cx);
@@ -872,7 +872,7 @@ mod tests {
     ) -> MainReply {
         MainReply {
             uuid: source.uuid().to_owned(),
-            files,
+            files: files.into_iter().map(|f| f.map(FileData::from)).collect(),
             error: error.map(JsString::from),
         }
     }

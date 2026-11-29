@@ -2,9 +2,8 @@
 //! the files a historical source asks for, read (and for `.wpilogxz`, decompressed) into the
 //! `historical-data` reply, plus the recent-document and `akit-log-path.txt` side effects.
 
-use std::sync::Arc;
-
 use asrs_formats::historical::{MainReply, MainRequest};
+use asrs_formats::worker::FileData;
 use asrs_formats::{revlog, wpilogxz};
 use asrs_js::string::JsString;
 use asrs_js::time::{Rng, create_uuid};
@@ -62,10 +61,10 @@ fn ends_with(path: &JsString, suffix: &str) -> bool {
     path.ends_with(&JsString::from(suffix), None)
 }
 
-fn reply(uuid: &str, files: Vec<Option<Vec<u8>>>, error: Option<JsString>) -> MainReply {
+fn reply(uuid: &str, files: Vec<Option<FileData>>, error: Option<JsString>) -> MainReply {
     MainReply {
         uuid: uuid.to_owned(),
-        files: files.into_iter().map(|f| f.map(Arc::from)).collect(),
+        files,
         error,
     }
 }
@@ -185,7 +184,13 @@ impl FileOpen<'_> {
             );
         }
 
-        let read = |p: &str| self.fs.read_file(p).ok();
+        let read = |p: &str| {
+            if delete_after_read {
+                self.fs.read_file(p).ok().map(FileData::from)
+            } else {
+                self.fs.read_log(p).ok()
+            }
+        };
         let mut error: Option<JsString> = None;
         let files = if ends_with(path, ".dslog") {
             if has_nul(path) {
@@ -209,7 +214,7 @@ impl FileOpen<'_> {
                     Err(ReadError::Read(e)) => Err(e.message),
                 };
                 match read {
-                    Ok(wpilog) => vec![Some(wpilog)],
+                    Ok(wpilog) => vec![Some(wpilog.into())],
                     Err(message) => {
                         error = Some(JsString::from(message.as_str()));
                         vec![None]
@@ -224,7 +229,7 @@ impl FileOpen<'_> {
                 return outcome;
             } else {
                 match self.fs.read_file(&fs_path) {
-                    Ok(compressed) => vec![Some(wpilogxz::decompress(&compressed))],
+                    Ok(compressed) => vec![Some(wpilogxz::decompress(&compressed).into())],
                     Err(ReadError::Open(_)) => vec![None],
                     Err(ReadError::Read(_)) => {
                         outcome.uncaught_error = true;
@@ -260,13 +265,13 @@ impl FileOpen<'_> {
 
 /// The files `historical-start` hands back for `path` when it needs no conversion: a `.dslog`
 /// also sends its sibling `.dsevents`, and a failed read is a `null` slot.
-pub fn read_files(path: &str) -> Vec<Option<Vec<u8>>> {
+pub fn read_files(path: &str) -> Vec<Option<FileData>> {
     let fs = crate::fs::RealFs;
     match path.strip_suffix(".dslog") {
         Some(stem) => vec![
-            fs.read_file(path).ok(),
-            fs.read_file(&format!("{stem}.dsevents")).ok(),
+            fs.read_log(path).ok(),
+            fs.read_log(&format!("{stem}.dsevents")).ok(),
         ],
-        None => vec![fs.read_file(path).ok()],
+        None => vec![fs.read_log(path).ok()],
     }
 }
