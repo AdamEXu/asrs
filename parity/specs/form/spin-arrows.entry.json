@@ -20,7 +20,7 @@
   "steps": [
    {
     "name": "number",
-    "markup": "<input id=n type=number style='position:absolute;left:20px;top:20px;width:200px' value=5>",
+    "markup": "<input id=n type=number style='position:absolute;left:20px;top:20px;width:200px;height:15px' value=5>",
     "ops": [
      [
       "move",
@@ -37,9 +37,9 @@
       "hover",
       [
        209,
-       22,
-       17,
-       17
+       23,
+       15,
+       16
       ]
      ],
      [
@@ -57,9 +57,9 @@
       "up-hover",
       [
        209,
-       22,
-       17,
-       17
+       23,
+       15,
+       16
       ]
      ],
      [
@@ -77,9 +77,9 @@
       "up-pressed",
       [
        209,
-       22,
-       17,
-       17
+       23,
+       15,
+       16
       ]
      ],
      [
@@ -107,9 +107,9 @@
       "down-hover",
       [
        209,
-       22,
-       17,
-       17
+       23,
+       15,
+       16
       ]
      ],
      [
@@ -127,9 +127,9 @@
       "down-pressed",
       [
        209,
-       22,
-       17,
-       17
+       23,
+       15,
+       16
       ]
      ],
      [
@@ -157,9 +157,9 @@
       "focused",
       [
        209,
-       22,
-       17,
-       17
+       23,
+       15,
+       16
       ]
      ]
     ]

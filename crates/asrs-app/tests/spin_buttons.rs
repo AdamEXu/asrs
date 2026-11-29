@@ -23,6 +23,7 @@ use asrs_ui::gpui::{
     Render, Styled, Window, WindowHandle, div, point, px, size,
 };
 use asrs_ui::input::{FieldEvent, FieldKind, FieldStyle, TextField};
+use asrs_ui::selection::colors::ForcedActive;
 
 const LEFT: f32 = 20.0;
 const TOP: f32 = 20.0;
@@ -341,7 +342,8 @@ fn main() {
 }
 
 /// Replays `form/spin-arrows`: the pixels of the buttons hovered, pressed and at rest, against
-/// what Chromium draws on Windows with Segoe Fluent Icons.
+/// what Chromium draws on Windows with Segoe Fluent Icons. The recorder emulates focus, so the
+/// page is active.
 fn windows_arrows() {
     if !asrs_ui::fluent_arrow::available() {
         println!("spin buttons: skipped, no Segoe Fluent Icons");
@@ -360,6 +362,9 @@ fn windows_arrows() {
     let records = vectors::load("form/spin-arrows/windows-x86_64").expect("vectors");
     let mut records = records.iter();
     let mut headless = HeadlessCapture::new(Arc::new(())).expect("headless");
+    headless
+        .context()
+        .update(|cx| cx.set_global(ForcedActive(true)));
     let (mut compared, mut worst) = (0, 0);
     for scale in list("scales").iter().map(|s| s.as_f64().expect("a scale")) {
         for theme in list("themes").iter().map(text) {

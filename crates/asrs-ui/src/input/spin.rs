@@ -2,7 +2,7 @@
 //! Chromium's native theme paints it. Its arrows are the scrollbar's, Segoe Fluent Icons glyphs
 //! where Windows has the font.
 
-use gpui_kit::{App, Bounds, Pixels, Window};
+use gpui_kit::{App, Bounds, ContentMask, Pixels, Window};
 use tiny_skia::{FillRule, Paint, PathBuilder, Transform};
 
 use crate::fluent_arrow::{self, Direction};
@@ -134,25 +134,21 @@ pub fn paint_spin_button(
     let scale = f64::from(window.scale_factor());
     let origin =
         [bounds.origin.x, bounds.origin.y].map(|v| (f64::from(f32::from(v)) * scale).round());
-    for (part, y, direction) in [(true, 0, Direction::Up), (false, half, Direction::Down)] {
-        let state = if part == up {
-            pointer
-        } else {
-            PointerState::Normal
-        };
-        let pressed = state == PointerState::Pressed;
-        let corner = [origin[0], origin[1] + f64::from(y)];
-        let color = ARROW[state as usize];
-        fluent_arrow::paint(
-            corner,
-            [w as i32, half],
-            direction,
-            pressed,
-            color,
-            window,
-            cx,
-        );
-    }
+    // Chromium's glyphs stop at the button's box, which the up arrow's reaches past at 1x.
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for (part, y, direction) in [(true, 0, Direction::Up), (false, half, Direction::Down)] {
+            let state = if part == up {
+                pointer
+            } else {
+                PointerState::Normal
+            };
+            let pressed = state == PointerState::Pressed;
+            let corner = [origin[0], origin[1] + f64::from(y)];
+            let color = ARROW[state as usize];
+            let size = [w as i32, half];
+            fluent_arrow::paint(corner, size, direction, pressed, color, window, cx);
+        }
+    });
 }
 
 #[cfg(test)]

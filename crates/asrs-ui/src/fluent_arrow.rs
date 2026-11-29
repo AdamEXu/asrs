@@ -5,7 +5,9 @@
 //! quarter pixels as `SkFont` draws it. Chromium looks the font up on every platform, but only
 //! Windows ships it; elsewhere the buttons keep `PaintArrow`'s triangles.
 
-use gpui_kit::{App, Window, point, px};
+use gpui_kit::{App, Window};
+#[cfg(windows)]
+use gpui_kit::{point, px};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
