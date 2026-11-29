@@ -71,6 +71,10 @@ impl TabBarGeometry {
         math::max2(self.client_width(), math::round(content))
     }
 
+    pub fn overflows(&self) -> bool {
+        self.scroll_width() > self.client_width()
+    }
+
     fn left_of(&self, index: usize) -> f64 {
         self.widths[..index.min(self.widths.len())].iter().sum()
     }
@@ -304,8 +308,7 @@ pub fn titles(
             row.child(title)
         };
     }
-    let overflows = geometry.scroll_width() > geometry.client_width();
-    scroller(overflows, row.children(ring)).into_any_element()
+    scroller(geometry.overflows(), row.children(ring)).into_any_element()
 }
 
 /// `div.tab-bar-shadow-left` or `-right` at `rect` (viewer coordinates relative to `origin`)

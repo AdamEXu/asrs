@@ -1600,7 +1600,11 @@ impl<H: FrameHost> Render for HubFrame<H> {
                 if let Some(field) = self.field3d_element(rect, appearance, scale, window, cx) {
                     renderer = renderer.child(field);
                 }
-                if let Some(table) = self.table_element(rect, appearance, scale, window, cx) {
+                let bar_layer = self.geometry.tab_bar().borrow().overflows();
+                let bar_layer = text::composited_scroller(bar_layer, scale);
+                if let Some(table) =
+                    self.table_element(rect, appearance, scale, bar_layer, window, cx)
+                {
                     renderer = renderer.child(table);
                 }
                 if let Some(console) = self.console_element(rect, appearance, scale, window, cx) {
