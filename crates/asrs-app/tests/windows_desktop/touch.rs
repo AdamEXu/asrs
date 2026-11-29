@@ -1,7 +1,7 @@
 //! Touch and pen in the hub against Chromium's, by `InjectSyntheticPointerInput`: a drag over a
 //! scroller pans it and flings, selecting no text, a held press opens the context menu as it
-//! lifts, a tap clicks, and drags and pinches over the timeline and line graph still move them,
-//! as drags of the sidebar's handle still resize it.
+//! lifts, a tap clicks, a pinch does nothing, drags over the timeline and line graph still move
+//! them, and drags of the sidebar's handle still resize it.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -50,7 +50,7 @@ tab.addEventListener("contextmenu", () => menus.push(ups));
 tab.addEventListener("click", () => clicks++);
 const offset = (id) => document.getElementById(id).scrollTop;
 window.state = () => [offset("scroll"), offset("table"), String(getSelection()).length,
-  menus.length, menus.length ? menus.at(-1) : -1, ups, clicks];
+  menus.length, menus.length ? menus.at(-1) : -1, ups, clicks, visualViewport.scale];
 </script>"#;
 
 /// Where the page puts its boxes, in its client px.
@@ -137,7 +137,11 @@ struct Chromium {
     clicks: f64,
     pen: f64,
     pen_selected: f64,
+    /// How far a pinch scrolled either box, and the page's zoom after it.
+    pinch: [f64; 2],
 }
+
+const PINCH: [f64; 2] = [40.0, 180.0];
 
 async fn chromium(
     cx: &mut AsyncApp,
@@ -169,6 +173,9 @@ async fn chromium(
     stroke(cx, pen, PointerKind::Pen, at(TABLE), [0.0, -120.0], 30, 300).await;
     sleep(cx, 800).await;
     let penned = electron.numbers(cx, state, "touchstate ").await;
+    pinch(cx, touch, at(SCROLL), PINCH[0], PINCH[1]).await;
+    sleep(cx, 800).await;
+    let pinched = electron.numbers(cx, state, "touchstate ").await;
     electron.request(cx, r#"{"op":"close"}"#, "closed").await;
     Chromium {
         drag: dragged[0],
@@ -179,6 +186,10 @@ async fn chromium(
         clicks: tapped[6] - held[6],
         pen: penned[1] - flung[1],
         pen_selected: penned[2],
+        pinch: [
+            (pinched[0] - penned[0]).abs() + (pinched[1] - penned[1]).abs(),
+            pinched[7],
+        ],
     }
 }
 
@@ -338,8 +349,8 @@ pub async fn run(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
     let pen = SyntheticPointer::new(PointerKind::Pen).expect("a synthetic pen");
     let theirs = chromium(cx, electron, &touch, &pen).await;
     report.check(
-        "Chromium: a touch drag scrolls by the finger's travel, then flings on",
-        near(theirs.drag, 150.0, 2.0) && theirs.coast > 20.0,
+        "Chromium: a touch drag scrolls by the finger's travel past the slop, then flings on",
+        near(theirs.drag, 135.0, 2.0) && theirs.coast > 20.0,
         format!("dragged {}, coasted {}", theirs.drag, theirs.coast),
     );
     report.check(
@@ -356,6 +367,15 @@ pub async fn run(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
         format!(
             "menu on lift {}, clicks {}",
             theirs.menu_on_lift, theirs.clicks
+        ),
+    );
+
+    report.check(
+        "Chromium: a pinch neither scrolls nor zooms",
+        theirs.pinch == [0.0, 1.0],
+        format!(
+            "scrolled {}, page zoom {}",
+            theirs.pinch[0], theirs.pinch[1]
         ),
     );
 
@@ -487,12 +507,12 @@ pub async fn run(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
     );
 
     let before = hub.range(cx);
-    pinch(cx, &touch, middle, 60.0, 240.0).await;
+    pinch(cx, &touch, middle, PINCH[0], PINCH[1]).await;
     sleep(cx, 1000).await;
     let after = hub.range(cx);
     report.check(
-        "touch: spreading two fingers over the line graph zooms in",
-        after[1] - after[0] < (before[1] - before[0]) * 0.9,
+        "touch: a pinch over the line graph neither pans nor zooms it, as in Chromium",
+        near(after[0], before[0], 1e-6) && near(after[1], before[1], 1e-6),
         format!("{before:?} to {after:?}"),
     );
 

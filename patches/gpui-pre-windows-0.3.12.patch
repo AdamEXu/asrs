@@ -463,7 +463,24 @@ diff --git a/src/platform.rs b/src/platform.rs
  };
  
  use anyhow::{Context as _, Result, anyhow};
-@@ -517,6 +519,22 @@
+@@ -31,7 +33,15 @@
+             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
+             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+         },
+-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
++        UI::{
++            Controls::{POINTER_DEVICE_INFO, POINTER_DEVICE_TYPE_TOUCH},
++            Input::{
++                KeyboardAndMouse::*,
++                Pointer::{GetPointerDeviceRects, GetPointerDevices},
++            },
++            Shell::*,
++            WindowsAndMessaging::*,
++        },
+     },
+     core::*,
+ };
+@@ -517,6 +527,52 @@
      }
  
      OsString::from_wide(&encoded)
@@ -478,15 +495,45 @@ diff --git a/src/platform.rs b/src/platform.rs
 +        GestureTuning {
 +            touch_slop: px(15.),
 +            long_press_duration: Duration::from_millis(500),
-+            scroll_physics: ScrollPhysics::FlingCurve,
++            scroll_physics: ScrollPhysics::PhysicsBased {
++                pixels_per_inch: touch_pixels_per_inch(),
++            },
 +            pan_from_slop: true,
 +            ..GestureTuning::default()
 +        }
 +    }
++}
++
++/// Chromium's `ScreenWin::GetPixelsPerInch` for the primary monitor: the density of the touch
++/// screen on it, or 96 without one.
++fn touch_pixels_per_inch() -> f32 {
++    const HIMETRIC_PER_INCH: f32 = 2540.;
++    let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
++    let mut count = 0;
++    if unsafe { GetPointerDevices(&mut count, None) }.is_err() || count == 0 {
++        return 96.;
++    }
++    let mut devices = vec![POINTER_DEVICE_INFO::default(); count as usize];
++    if unsafe { GetPointerDevices(&mut count, Some(devices.as_mut_ptr())) }.is_err() {
++        return 96.;
++    }
++    devices.truncate(count as usize);
++    devices
++        .iter()
++        .filter(|device| {
++            device.pointerDeviceType == POINTER_DEVICE_TYPE_TOUCH && device.monitor == monitor
++        })
++        .find_map(|device| {
++            let (mut himetric, mut display) = (RECT::default(), RECT::default());
++            unsafe { GetPointerDeviceRects(device.device, &mut himetric, &mut display) }.ok()?;
++            let inches = (himetric.bottom - himetric.top) as f32 / HIMETRIC_PER_INCH;
++            (inches > 0.).then(|| (display.bottom - display.top) as f32 / inches)
++        })
++        .unwrap_or(96.)
  }
  
  impl Platform for WindowsPlatform {
-@@ -537,6 +555,10 @@
+@@ -537,6 +593,10 @@
  
      fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
          self.text_system.clone()

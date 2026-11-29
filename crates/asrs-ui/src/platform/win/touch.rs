@@ -3,9 +3,8 @@
 //! context menu when it lifts. Any other contact is left to the system, which turns it into a
 //! mouse, so the drags of handles, sliders and the 3D view keep working.
 //!
-//! Chromium does nothing with a pinch over a scroller, but Windows sent the window Ctrl and the
-//! wheel for it while it had every touch, which zooms the line graph and the timeline; a second
-//! finger over a scroller still does.
+//! A second finger on a recognized contact starts a pinch, which Electron's page ignores: both
+//! fingers are taken and the first one's gesture is cancelled.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -15,13 +14,13 @@ use gpui_kit::{
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput,
     Point, Render, TouchPhase, Window, point, px,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::Pointer::{GetPointerInfo, GetPointerType, POINTER_INFO};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, PostMessageW, WHEEL_DELTA, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE,
+    DefWindowProcW, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, WM_NCDESTROY, WM_POINTERCAPTURECHANGED,
+    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE,
 };
 
 use super::window::scale;
@@ -31,20 +30,6 @@ const ID: usize = 0x7463_6873;
 /// `GestureConfigurationAura`'s `max_touch_move_in_pixels_for_click`: a held press that moved
 /// further is no long tap.
 const SLOP: f32 = 15.0;
-
-/// `MK_CONTROL`.
-const CONTROL: usize = 0x0008;
-
-/// Wheel units a pinch sends as its fingers go `e` times as far apart.
-const WHEEL_PER_E: f64 = WHEEL_DELTA as f64 / std::f64::consts::LN_2;
-
-struct Pinch {
-    fingers: [u32; 2],
-    /// How far apart the fingers were, in device px.
-    apart: f64,
-    /// Wheel units not sent yet.
-    rest: f64,
-}
 
 enum Route {
     Gpui,
@@ -63,7 +48,8 @@ struct Touch {
     listening: Option<u64>,
     /// Contacts the recognizer has, by pointer id.
     recognized: HashSet<u32>,
-    pinch: Option<Pinch>,
+    /// The fingers of a pinch, which nothing sees.
+    pinched: HashSet<u32>,
 }
 
 thread_local! {
@@ -168,16 +154,12 @@ fn context_click(window: &mut Window, position: Point<Pixels>, cx: &mut App) {
     }
 }
 
-fn screen(id: u32) -> Option<POINT> {
+/// Where the contact `id` is, in the window's logical px.
+fn position(hwnd: HWND, id: u32) -> Option<Point<Pixels>> {
     let mut info = POINTER_INFO::default();
     // SAFETY: `info` outlives the call.
     unsafe { GetPointerInfo(id, &mut info) }.ok()?;
-    Some(info.ptPixelLocation)
-}
-
-/// Where the contact `id` is, in the window's logical px.
-fn position(hwnd: HWND, id: u32) -> Option<Point<Pixels>> {
-    let mut at = screen(id)?;
+    let mut at = info.ptPixelLocation;
     // SAFETY: `at` outlives the call.
     if !unsafe { ScreenToClient(hwnd, &mut at) }.as_bool() {
         return None;
@@ -186,20 +168,20 @@ fn position(hwnd: HWND, id: u32) -> Option<Point<Pixels>> {
     Some(point(px(at.x as f32 / scale), px(at.y as f32 / scale)))
 }
 
-fn is_contact(id: u32) -> bool {
+/// Whether `id` is a touch or a pen, or `None` once the system has forgotten it.
+fn is_contact(id: u32) -> Option<bool> {
     let mut kind = POINTER_INPUT_TYPE::default();
     // SAFETY: `kind` outlives the call.
-    unsafe { GetPointerType(id, &mut kind) }.is_ok() && (kind == PT_TOUCH || kind == PT_PEN)
-}
-
-fn apart(a: POINT, b: POINT) -> f64 {
-    f64::from(a.x - b.x).hypot(f64::from(a.y - b.y))
+    unsafe { GetPointerType(id, &mut kind) }.ok()?;
+    Some(kind == PT_TOUCH || kind == PT_PEN)
 }
 
 fn route(hwnd: HWND, message: u32, id: u32) -> Route {
+    if is_contact(id) == Some(false) {
+        return Route::Gpui;
+    }
     match message {
-        WM_POINTERDOWN if is_contact(id) => press(hwnd, id),
-        WM_POINTERDOWN => Route::Gpui,
+        WM_POINTERDOWN => press(hwnd, id),
         WM_POINTERUPDATE => moved(hwnd, id),
         _ => lift(hwnd, id),
     }
@@ -207,39 +189,27 @@ fn route(hwnd: HWND, message: u32, id: u32) -> Route {
 
 fn press(hwnd: HWND, id: u32) -> Route {
     let at = position(hwnd, id);
-    let (pinching, alone) = with(hwnd, |touch| {
-        if touch.pinch.is_some() {
-            touch.recognized.insert(id);
+    let cancelled = with(hwnd, |touch| {
+        if !touch.pinched.is_empty() || !touch.recognized.is_empty() {
+            let first = touch.recognized.drain().next();
+            touch.pinched.extend(first);
+            touch.pinched.insert(id);
+            return Some(first);
         }
-        let alone = touch.recognized.iter().next().copied();
-        (
-            touch.pinch.is_some(),
-            alone.filter(|_| touch.recognized.len() == 1),
-        )
+        None
     });
-    if pinching {
-        return Route::Taken;
-    }
-    if let Some(first) = alone
-        && let (Some(a), Some(b)) = (screen(first), screen(id))
-    {
-        with(hwnd, |touch| {
-            touch.recognized.insert(id);
-            touch.pinch = Some(Pinch {
-                fingers: [first, id],
-                apart: apart(a, b),
-                rest: 0.0,
-            });
-        });
-        // SAFETY: the window belongs to this thread; GPUI ends the first finger's gesture.
-        unsafe {
-            DefSubclassProc(
-                hwnd,
-                WM_POINTERCAPTURECHANGED,
-                WPARAM(first as usize),
-                LPARAM(0),
-            )
-        };
+    if let Some(first) = cancelled {
+        if let Some(first) = first {
+            // SAFETY: the window belongs to this thread; GPUI ends the first finger's gesture.
+            unsafe {
+                DefSubclassProc(
+                    hwnd,
+                    WM_POINTERCAPTURECHANGED,
+                    WPARAM(first as usize),
+                    LPARAM(0),
+                )
+            };
+        }
         return Route::Taken;
     }
     with(hwnd, |touch| {
@@ -249,7 +219,7 @@ fn press(hwnd: HWND, id: u32) -> Route {
                 .find(|(bounds, _)| bounds.contains(&at))
                 .is_some_and(|r| r.1)
         });
-        if over || !touch.recognized.is_empty() {
+        if over {
             touch.recognized.insert(id);
             Route::Gpui
         } else {
@@ -259,62 +229,25 @@ fn press(hwnd: HWND, id: u32) -> Route {
 }
 
 fn moved(hwnd: HWND, id: u32) -> Route {
-    let (recognized, fingers) = with(hwnd, |touch| {
-        let fingers = touch.pinch.as_ref().map(|pinch| pinch.fingers);
-        (touch.recognized.contains(&id), fingers)
-    });
-    let Some(fingers) = fingers else {
-        return if recognized {
+    with(hwnd, |touch| {
+        if touch.pinched.contains(&id) {
+            Route::Taken
+        } else if touch.recognized.contains(&id) {
             Route::Gpui
         } else {
             Route::System
-        };
-    };
-    if !fingers.contains(&id) {
-        return if recognized {
-            Route::Taken
-        } else {
-            Route::System
-        };
-    }
-    let (Some(a), Some(b)) = (screen(fingers[0]), screen(fingers[1])) else {
-        return Route::Taken;
-    };
-    let units = with(hwnd, |touch| {
-        let pinch = touch.pinch.as_mut()?;
-        let now = apart(a, b);
-        if pinch.apart <= 0.0 || now <= 0.0 {
-            return None;
         }
-        let units = WHEEL_PER_E * (now / pinch.apart).ln() + pinch.rest;
-        pinch.apart = now;
-        pinch.rest = units - units.trunc();
-        Some(units.trunc() as i16)
-    });
-    if let Some(units) = units.filter(|units| *units != 0) {
-        let wheel = (usize::from(units as u16) << 16) | CONTROL;
-        let x = ((a.x + b.x) / 2) as u16 as u32;
-        let y = ((a.y + b.y) / 2) as u16 as u32;
-        let at = LPARAM(((y << 16) | x) as isize);
-        // SAFETY: no preconditions.
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEWHEEL, WPARAM(wheel), at) };
-    }
-    Route::Taken
+    })
 }
 
 fn lift(hwnd: HWND, id: u32) -> Route {
     with(hwnd, |touch| {
-        let pinched = touch
-            .pinch
-            .as_ref()
-            .is_some_and(|p| p.fingers.contains(&id));
-        if pinched {
-            touch.pinch = None;
-        }
-        match touch.recognized.remove(&id) {
-            true if pinched || touch.pinch.is_some() => Route::Taken,
-            true => Route::Gpui,
-            false => Route::System,
+        if touch.pinched.remove(&id) {
+            Route::Taken
+        } else if touch.recognized.remove(&id) {
+            Route::Gpui
+        } else {
+            Route::System
         }
     })
 }
