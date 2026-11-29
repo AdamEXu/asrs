@@ -1,0 +1,119 @@
+#![allow(clippy::disallowed_methods)]
+
+//! Which text of the real hub window, headless, is LCD where the hub is not opaque (the acrylic hub
+//! on Windows), as upstream's Windows captures read it.
+
+#[path = "support/hub_page.rs"]
+mod hub_page;
+
+use std::sync::Arc;
+
+use asrs_canvas::text::lut::{LcdGammaLut, ROWS};
+use asrs_canvas::text::{
+    Bounds, FixedAdvance, FontMetrics, Glyph, LcdMask, Mask, Shaped, TextBackend,
+};
+use asrs_js::string::JsString;
+use asrs_js::value::JsValue;
+use asrs_model::tab_type::TabType;
+use asrs_ui::capture::HeadlessCapture;
+use asrs_ui::text::{FontSpec, TextSystem};
+use hub_page::Page;
+
+const KEY: &str = "/Messages";
+
+struct Blocks;
+
+impl TextBackend for Blocks {
+    fn shape(&mut self, font: &FontSpec, text: &str, zoom: f32) -> Shaped {
+        FixedAdvance.shape(font, text, zoom)
+    }
+
+    fn metrics(&mut self, font: &FontSpec) -> FontMetrics {
+        FixedAdvance.metrics(font)
+    }
+
+    fn glyph_bounds(&mut self, glyph: Glyph) -> Option<Bounds> {
+        FixedAdvance.glyph_bounds(glyph)
+    }
+
+    fn raw_mask(&mut self, _: Glyph, _: f64, _: f64, _: u8) -> Option<Arc<Mask>> {
+        Some(Arc::new(Mask {
+            left: 0,
+            top: -8,
+            width: 2,
+            height: 8,
+            data: vec![0xff; 16],
+            color: false,
+        }))
+    }
+
+    fn raw_mask_transformed(&mut self, _: Glyph, _: [f64; 4], _: (u8, u8)) -> Option<Arc<Mask>> {
+        None
+    }
+
+    fn raw_lcd_mask(&mut self, _: Glyph, _: f64, _: f64, _: u8) -> Option<Arc<LcdMask>> {
+        Some(Arc::new(LcdMask {
+            left: 0,
+            top: -8,
+            width: 2,
+            height: 8,
+            data: vec![0xff; 48],
+        }))
+    }
+}
+
+fn lut() -> LcdGammaLut {
+    let row = std::array::from_fn(|i| i as u8);
+    LcdGammaLut::from_rows([[row; ROWS]; 3])
+}
+
+fn console_lcd_runs(scale: f32, lines: usize) -> u64 {
+    let mut headless = HeadlessCapture::new(Arc::new(())).expect("headless app");
+    headless
+        .context()
+        .update(|cx| TextSystem::set_backend(cx, Box::new(Blocks), Some(lut())));
+    let mut page = Page::open(&mut headless, scale);
+    let id = page.window.window_id();
+    page.headless
+        .context()
+        .update(|cx| TextSystem::set_grayscale(cx, id));
+    page.model(|model| {
+        let mut log = model.page().shared_log().borrow_mut();
+        for i in 0..lines {
+            let text = JsString::from(format!("line {i}").as_str());
+            log.put_string(&JsString::from(KEY), i as f64 / 10.0, text)
+                .unwrap();
+        }
+    });
+    page.open_tab(TabType::Console, &JsValue::string(KEY));
+    page.frames(3);
+    let runs = page
+        .headless
+        .context()
+        .update(|cx| TextSystem::stats(cx, id).lcd);
+    page.close();
+    runs
+}
+
+fn console_header_is_lcd_only_while_the_console_scrolls(scale: f32) {
+    let still = console_lcd_runs(scale, 3);
+    let scrolling = console_lcd_runs(scale, 200);
+    assert!(
+        scrolling > still,
+        "{scale}x: {scrolling} LCD runs with a console that scrolls, {still} without"
+    );
+    if scale >= 1.5 {
+        assert_eq!(still, 0, "{scale}x: tabs and the header are grayscale");
+    }
+}
+
+fn main() {
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        println!("hub lcd: skipped, no headless renderer on this platform");
+        return;
+    }
+    for scale in [1.0, 2.0] {
+        console_header_is_lcd_only_while_the_console_scrolls(scale);
+    }
+    println!("hub_lcd: ok");
+}
