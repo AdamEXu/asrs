@@ -308,28 +308,9 @@ fn dump(name: &str, image: &WindowImage) {
     asrs_parity::pixel::write_png(&path, &rgba).expect("png");
 }
 
-/// Covers the scrollbar's buttons, whose arrows Chromium draws on Windows with the Segoe Fluent
-/// Icons font and the port does not (#413).
-fn blank_arrows(image: &mut WindowImage, scale: f64) {
-    let bar = (15.0 * scale) as u32;
-    let button = (18.0 * scale) as u32;
-    let (w, h) = (image.width, image.height);
-    for y in (1..1 + button).chain(h - 1 - button..h - 1) {
-        for x in w - 1 - bar..w - 1 {
-            let i = ((y * w + x) * 4) as usize;
-            image.rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
-        }
-    }
-}
-
 /// The checks of one case: the same box below the select, and no pixel of it more than 32 levels
 /// off, open and after a Down.
-pub fn compare(
-    case: &Case,
-    theirs: &Shots,
-    ours: &Shots,
-    scale: f64,
-) -> Vec<(String, bool, String)> {
+pub fn compare(case: &Case, theirs: &Shots, ours: &Shots) -> Vec<(String, bool, String)> {
     let Some(their_box) = changed(&theirs.closed, &theirs.open) else {
         return vec![(
             format!("{} list opens in Electron", case.name),
@@ -350,13 +331,8 @@ pub fn compare(
         ("open", &theirs.open, &ours.open),
         ("down", &theirs.down, &ours.down),
     ] {
-        let mut a = crop(a, their_box);
-        let mut b = crop(b, [x, y, their_box[2], their_box[3]]);
-        if cfg!(windows) && case.items.len() > 20 {
-            for image in [&mut a, &mut b] {
-                blank_arrows(image, scale);
-            }
-        }
+        let a = crop(a, their_box);
+        let b = crop(b, [x, y, their_box[2], their_box[3]]);
         dump(&format!("{}-{state}-electron", case.name), &a);
         dump(&format!("{}-{state}-asrs", case.name), &b);
         let (any, far) = (differing(&a, &b, 0), differing(&a, &b, 32));

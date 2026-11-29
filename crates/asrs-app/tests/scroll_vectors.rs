@@ -19,19 +19,28 @@ use asrs_ui::gpui::{
 };
 use asrs_ui::scroll::{self, Extent, Request, Scrollbars, Style};
 
+#[path = "support/strips.rs"]
+mod strips;
+
+use strips::{differs, expand, largest};
+
 /// The host whose recording stands for this one: Blink's offsets and Skia's GPU rasterization, which
 /// the recorder runs on SwiftShader on Linux, are the same on both of a system's architectures.
-const HOST: &str = if cfg!(target_os = "macos") {
-    "macos-aarch64"
-} else {
-    "linux-x86_64"
-};
+/// `scroll/arrows` holds the Segoe Fluent Icons arrows of Windows alone.
+fn host(id: &str) -> &'static str {
+    if id == "scroll/arrows" {
+        "windows-x86_64"
+    } else if cfg!(target_os = "macos") {
+        "macos-aarch64"
+    } else {
+        "linux-x86_64"
+    }
+}
 const FRAME: Duration = Duration::from_millis(10);
 /// How long the recorder waits for offsets to stay the same.
 const SETTLE: u32 = 27;
 /// A held press goes on by a frame's worth more or less: 20 pages a second, at 60 Hz.
 const HELD_PAGES: f64 = 20.0 / 60.0;
-const LEVELS: u8 = 12;
 
 struct Scroller {
     rect: [f64; 4],
@@ -337,13 +346,14 @@ impl Page<'_> {
             );
             self.update(|view, style| {
                 let (max, client) = (view.max(style), view.client(style));
+                let axis = usize::from(name == "a.scrollTop");
                 let value = match value {
-                    "(a.scrollHeight-a.clientHeight)/2" => {
-                        (view.content[1].max(client[1]) - client[1]) / 2.0
+                    "(a.scrollHeight-a.clientHeight)/2" | "(a.scrollWidth-a.clientWidth)/2" => {
+                        (view.content[axis].max(client[axis]) - client[axis]) / 2.0
                     }
+                    "a.scrollHeight" | "a.scrollWidth" => view.content[axis],
                     number => number.parse().expect("a number"),
                 };
-                let axis = usize::from(name == "a.scrollTop");
                 view.wheel.stop();
                 view.offset[axis] = assign_scroll_offset(value, max[axis], view.scale);
             });
@@ -394,53 +404,16 @@ impl Page<'_> {
     }
 }
 
-/// The rows a record's runs spell out.
-fn expand(rows: &Json) -> Vec<Vec<[u8; 3]>> {
-    let mut out = Vec::new();
-    for row in items(rows) {
-        let [count, runs] = items(row) else {
-            panic!("a row is a count and its runs");
-        };
-        let mut line = Vec::new();
-        for run in text(runs).split(' ') {
-            let (n, color) = run.split_once(':').expect("a run");
-            let channel = |i: usize| u8::from_str_radix(&color[i..i + 2], 16).expect("hex");
-            let color = [channel(0), channel(2), channel(4)];
-            line.extend(std::iter::repeat_n(color, n.parse().expect("a length")));
-        }
-        out.extend(std::iter::repeat_n(line, number(count) as usize));
-    }
-    out
-}
-
-/// The first pixel that differs by more than antialiasing does between rasterizers.
-fn differs(want: &[Vec<[u8; 3]>], got: &[Vec<[u8; 3]>]) -> Option<String> {
-    assert_eq!(want.len(), got.len(), "rows");
-    let hex = |row: &[[u8; 3]]| {
-        row.iter()
-            .map(|[r, ..]| format!(" {r:02x}"))
-            .collect::<String>()
-    };
-    for (y, (want, got)) in want.iter().zip(got).enumerate() {
-        assert_eq!(want.len(), got.len(), "columns");
-        let off = |(w, g): (&[u8; 3], &[u8; 3])| (0..3).any(|c| w[c].abs_diff(g[c]) > LEVELS);
-        if let Some(x) = want.iter().zip(got).position(off) {
-            let (want, got) = (hex(want), hex(got));
-            return Some(format!("({x}, {y}): recorded{want}, drawn{got}"));
-        }
-    }
-    None
-}
-
-fn replay(headless: &mut HeadlessCapture, id: &str) -> [usize; 3] {
+fn replay(headless: &mut HeadlessCapture, id: &str) -> ([usize; 3], u8) {
     let spec = vectors::workspace_root().join(format!("parity/specs/{id}.entry.json"));
     let spec = json::parse(&std::fs::read_to_string(spec).expect("the spec")).expect("JSON");
     let fixture = spec.get("fixture").expect("a fixture");
     let jump = matches!(fixture.get("jump"), Some(Json::Bool(true)));
     let list = |key: &str| items(fixture.get(key).expect("a list")).to_vec();
-    let records = vectors::load(&format!("{id}/{HOST}")).expect("vectors");
+    let records = vectors::load(&format!("{id}/{}", host(id))).expect("vectors");
     let mut records = records.iter();
     let mut counts = [0; 3];
+    let mut worst = 0;
     let styles: Vec<String> = if cfg!(target_os = "macos") {
         list("styles").iter().map(text).collect()
     } else {
@@ -455,10 +428,18 @@ fn replay(headless: &mut HeadlessCapture, id: &str) -> [usize; 3] {
         headless
             .context()
             .update(|cx| scroll::set_style(kind, jump, cx));
-        for scale in list("scales").iter().map(number) {
+        let themes = match fixture.get("themes") {
+            Some(themes) => items(themes).iter().map(text).collect(),
+            None => vec!["light".to_owned()],
+        };
+        for (scale, theme) in list("scales")
+            .iter()
+            .map(number)
+            .flat_map(|scale| themes.iter().map(move |theme| (scale, theme)))
+        {
             for step in list("steps") {
                 let name = format!(
-                    "{id} {style} {scale}x {}",
+                    "{id} {style} {scale}x {theme} {}",
                     text(step.get("name").expect("name"))
                 );
                 let mut page = Page::open(
@@ -486,6 +467,7 @@ fn replay(headless: &mut HeadlessCapture, id: &str) -> [usize; 3] {
                         if let Some(at_pixel) = differs(&want, &got) {
                             panic!("{at}: {at_pixel}");
                         }
+                        worst = worst.max(largest(&want, &got));
                         counts[1] += 1;
                         continue;
                     }
@@ -558,7 +540,7 @@ fn replay(headless: &mut HeadlessCapture, id: &str) -> [usize; 3] {
         }
     }
     assert!(records.next().is_none(), "{id}: records left over");
-    counts
+    (counts, worst)
 }
 
 /// An overlay scrollbar draws frames while it fades and none after.
@@ -594,7 +576,28 @@ fn fades_end(headless: &mut HeadlessCapture) {
     assert_eq!(faded, after, "frames after the fade");
 }
 
+/// `scroll/arrows` on Windows, where the recording has the icon font's arrows.
+fn windows_arrows() {
+    if asrs_parity::ci::skip_in_ci("scroll vectors", "a desktop") {
+        return;
+    }
+    if !asrs_ui::fluent_arrow::available() {
+        println!("scroll vectors: skipped, no Segoe Fluent Icons");
+        return;
+    }
+    let mut headless = HeadlessCapture::new(Arc::new(())).expect("headless");
+    let ([offsets, strips, _], worst) = replay(&mut headless, "scroll/arrows");
+    let compared = strips;
+    assert!(compared > 0, "scroll/arrows: nothing compared");
+    println!("scroll/arrows: {offsets} offsets, {strips} strips, at most {worst} levels off");
+    println!("scroll_vectors: ok");
+}
+
 fn main() {
+    if cfg!(windows) {
+        windows_arrows();
+        return;
+    }
     if !cfg!(any(target_os = "macos", target_os = "linux")) {
         println!("scroll vectors: skipped, no headless renderer on this platform");
         return;
@@ -611,8 +614,9 @@ fn main() {
         if !mac && matches!(id, "scroll/jump" | "scroll/fade") {
             continue;
         }
-        let [offsets, strips, fades] = replay(&mut headless, id);
-        assert!(offsets + fades > 0, "{id}: nothing compared");
+        let ([offsets, strips, fades], _) = replay(&mut headless, id);
+        let compared = offsets + fades;
+        assert!(compared > 0, "{id}: nothing compared");
         println!("{id}: {offsets} offsets, {strips} strips, {fades} fades");
     }
     if mac {

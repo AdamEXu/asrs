@@ -91,7 +91,16 @@ pub fn geometry(
     let ch = h - 2 * border - pt - pb;
     let spins = kind == FieldKind::Number && style.spin_button;
     let spin_w = if spins { lu(spin::WIDTH * scale) } else { 0 };
-    let spin = spins.then(|| [x + cw - spin_w, y, spin_w, ch].map(px_of));
+    let line = lu(line);
+    // The spin button stretches over the editor's container, which takes the editor's line where
+    // that is taller than the content box and is centred like it. Recorded on Windows only, so
+    // macOS keeps the content box.
+    let (spin_y, spin_h) = if line > ch && !cfg!(target_os = "macos") {
+        (y + (ch - line) / 2, line)
+    } else {
+        (y, ch)
+    };
+    let spin = spins.then(|| [x + cw - spin_w, spin_y, spin_w, spin_h].map(px_of));
     let (editor_w, cancel) = if style.cancel_button {
         let em = lu(style.font.size * scale);
         let (start, end) = (lu(scale), lu(3.0 * scale));
@@ -104,7 +113,6 @@ pub fn geometry(
     } else {
         ((cw - spin_w).max(0), None)
     };
-    let line = lu(line);
     FieldGeometry {
         border: px_of(border),
         editor: [x, y + (ch - line) / 2, editor_w, line].map(px_of),

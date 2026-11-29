@@ -98,6 +98,7 @@ pub struct DirectWrite {
     matched: HashMap<(String, u32, bool), Option<usize>>,
     faces: Vec<Face>,
     primary: HashMap<FontKey, u32>,
+    named: HashMap<(usize, u32), u32>,
     substitutes: HashMap<(FontKey, usize), u32>,
 }
 
@@ -129,6 +130,7 @@ impl DirectWrite {
             matched: HashMap::new(),
             faces: Vec::new(),
             primary: HashMap::new(),
+            named: HashMap::new(),
             substitutes: HashMap::new(),
         };
         backend.resolve(&FontSpec::default())?;
@@ -150,6 +152,33 @@ impl DirectWrite {
         self.typefaces[self.faces[face as usize].typeface]
             .path
             .clone()
+    }
+
+    /// The glyph of `c` in the face `SkFontMgr::matchFamilyStyle` gives for `family` in the
+    /// default style, at `size` px, or `None` without that family or that character in it.
+    pub fn named_glyph(&mut self, family: &str, c: char, size: f32) -> Option<Glyph> {
+        let typeface = self.match_family(family, 400.0, false)?;
+        let id = self.typefaces[typeface].shaper.glyph_index(c)?.0;
+        if id == 0 {
+            return None;
+        }
+        let face = *self
+            .named
+            .entry((typeface, size.to_bits()))
+            .or_insert_with(|| {
+                self.faces.push(Face {
+                    typeface,
+                    size,
+                    skew: false,
+                    embolden: false,
+                    fallback: false,
+                });
+                (self.faces.len() - 1) as u32
+            });
+        Some(Glyph {
+            face,
+            id: u32::from(id),
+        })
     }
 
     fn typeface(&mut self, font: &IDWriteFont) -> Option<usize> {

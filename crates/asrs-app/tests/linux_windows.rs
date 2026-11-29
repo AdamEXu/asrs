@@ -939,7 +939,7 @@ async fn list_look(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) 
         electron.request(cx, list_look::CLOSE, "closeSelect").await;
         let theirs = list_look::Shots { closed, open, down };
         let ours = list_look::ours(cx, &case, anchor[3], scale(), [DOWN, ESCAPE]).await;
-        for (name, ok, detail) in list_look::compare(&case, &theirs, &ours, scale()) {
+        for (name, ok, detail) in list_look::compare(&case, &theirs, &ours) {
             report.check(&name, ok, detail);
         }
     }

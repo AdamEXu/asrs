@@ -3,7 +3,8 @@
 //! Replays `form/spin-buttons`: mouse input to a number input's spin buttons in Blink, on a
 //! [`TextField`] over the form model the views use, in a headless window. The value, the focus,
 //! the selection and the events after every step must equal the recording, and a held button must
-//! repeat after the recorded delays.
+//! repeat after the recorded delays. On Windows it replays `form/spin-arrows` instead: the buttons'
+//! pixels, whose arrows are Segoe Fluent Icons glyphs there.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,12 +23,16 @@ use asrs_ui::gpui::{
     Render, Styled, Window, WindowHandle, div, point, px, size,
 };
 use asrs_ui::input::{FieldEvent, FieldKind, FieldStyle, TextField};
+use asrs_ui::selection::colors::ForcedActive;
 
 const LEFT: f32 = 20.0;
 const TOP: f32 = 20.0;
 const WIDTH: f32 = 208.0;
 const HEIGHT: f32 = 21.0;
 const MS: Duration = Duration::from_millis(1);
+
+#[path = "support/strips.rs"]
+mod strips;
 
 type Events = Rc<RefCell<Vec<(&'static str, String)>>>;
 
@@ -80,7 +85,7 @@ struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    fn open(headless: &'a mut HeadlessCapture, markup: &str) -> Page<'a> {
+    fn open(headless: &'a mut HeadlessCapture, markup: &str, scale: f32) -> Page<'a> {
         let mut input = NumberInput::default();
         if let Some(step) = attribute(markup, "step") {
             input.set_step(JsString::from(step));
@@ -91,7 +96,7 @@ impl<'a> Page<'a> {
         let events = Events::default();
         let heard = events.clone();
         let window = headless
-            .open_window(size(px(400.0), px(200.0)), 1.0, |window, cx| {
+            .open_window(size(px(400.0), px(200.0)), scale, |window, cx| {
                 let field = cx.new(|cx| {
                     let style = FieldStyle::native();
                     let model = FormNumber(input);
@@ -148,38 +153,43 @@ impl<'a> Page<'a> {
         });
     }
 
-    fn apply(&mut self, op: &[Json]) {
-        let position = |(x, y): (f32, f32)| point(px(x), px(y));
-        match text(&op[0]).as_str() {
-            "move" => {
-                self.at = place(&text(&op[1]));
-                let moved = PlatformInput::MouseMove(MouseMoveEvent {
-                    position: position(self.at),
-                    pressed_button: self.pressed.then_some(MouseButton::Left),
-                    modifiers: Modifiers::default(),
-                });
-                self.dispatch(moved);
-            }
-            "put" => self.at = place(&text(&op[1])),
+    fn pointer(&mut self, kind: &str, at: (f32, f32)) {
+        self.at = at;
+        let position = point(px(at.0), px(at.1));
+        let event = match kind {
+            "move" => PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: self.pressed.then_some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
             "press" => {
                 self.pressed = true;
-                self.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+                PlatformInput::MouseDown(MouseDownEvent {
                     button: MouseButton::Left,
-                    position: position(self.at),
+                    position,
                     modifiers: Modifiers::default(),
                     click_count: 1,
                     first_mouse: false,
-                }));
+                })
             }
-            "release" => {
+            _ => {
                 self.pressed = false;
-                self.dispatch(PlatformInput::MouseUp(MouseUpEvent {
+                PlatformInput::MouseUp(MouseUpEvent {
                     button: MouseButton::Left,
-                    position: position(self.at),
+                    position,
                     modifiers: Modifiers::default(),
                     click_count: 1,
-                }));
+                })
             }
+        };
+        self.dispatch(event);
+    }
+
+    fn apply(&mut self, op: &[Json]) {
+        match text(&op[0]).as_str() {
+            "move" => self.pointer("move", place(&text(&op[1]))),
+            "put" => self.at = place(&text(&op[1])),
+            kind @ ("press" | "release") => self.pointer(kind, self.at),
             "type" => {
                 assert_eq!(text(&op[1]), "7");
                 self.key("7");
@@ -229,8 +239,8 @@ fn main() {
     if asrs_parity::ci::skip_in_ci("spin buttons", "a GPU") {
         return;
     }
-    if cfg!(target_os = "windows") {
-        println!("spin buttons: skipped, no headless renderer on this platform");
+    if cfg!(windows) {
+        windows_arrows();
         return;
     }
     let spec = vectors::workspace_root().join("parity/specs/form/spin-buttons.entry.json");
@@ -248,7 +258,11 @@ fn main() {
     let (mut compared, mut held) = (0, 0);
     for step in steps {
         let name = text(step.get("name").expect("a name"));
-        let mut page = Page::open(&mut headless, &text(step.get("markup").expect("markup")));
+        let mut page = Page::open(
+            &mut headless,
+            &text(step.get("markup").expect("markup")),
+            1.0,
+        );
         let ops = step.get("ops").and_then(Json::as_array).expect("ops");
         for op in std::iter::once(&Json::Null).chain(ops) {
             let record = records.next().expect("a record");
@@ -325,4 +339,83 @@ fn main() {
     assert!(records.next().is_none(), "a record no step has");
     assert!(held > 0, "nothing was held");
     println!("spin buttons: {compared} records, {held} holds");
+}
+
+/// Replays `form/spin-arrows`: the pixels of the buttons hovered, pressed and at rest, against
+/// what Chromium draws on Windows with Segoe Fluent Icons. The recorder emulates focus, so the
+/// page is active.
+fn windows_arrows() {
+    if !asrs_ui::fluent_arrow::available() {
+        println!("spin buttons: skipped, no Segoe Fluent Icons");
+        return;
+    }
+    let spec = vectors::workspace_root().join("parity/specs/form/spin-arrows.entry.json");
+    let spec = json::parse(&std::fs::read_to_string(spec).expect("the spec")).expect("JSON");
+    let fixture = spec.get("fixture").expect("a fixture");
+    let list = |key: &str| {
+        fixture
+            .get(key)
+            .and_then(Json::as_array)
+            .expect(key)
+            .to_vec()
+    };
+    let records = vectors::load("form/spin-arrows/windows-x86_64").expect("vectors");
+    let mut records = records.iter();
+    let mut headless = HeadlessCapture::new(Arc::new(())).expect("headless");
+    headless
+        .context()
+        .update(|cx| cx.set_global(ForcedActive(true)));
+    let (mut compared, mut worst) = (0, 0);
+    for scale in list("scales").iter().map(|s| s.as_f64().expect("a scale")) {
+        for theme in list("themes").iter().map(text) {
+            for step in list("steps") {
+                let name = format!("{scale}x {theme} {}", text(step.get("name").expect("name")));
+                records.next().expect("the boxes");
+                let markup = text(step.get("markup").expect("markup"));
+                let mut page = Page::open(&mut headless, &markup, scale as f32);
+                for op in step.get("ops").and_then(Json::as_array).expect("ops") {
+                    let op = op.as_array().expect("an op");
+                    let at = |i: usize| op[i].as_f64().expect("a number") as f32;
+                    match text(&op[0]).as_str() {
+                        kind @ ("move" | "press" | "release") => page.pointer(kind, (at(1), at(2))),
+                        "wait" => {
+                            let wait = Duration::from_millis(at(1) as u64);
+                            page.headless.context().advance_clock(wait);
+                            page.headless.context().run_until_parked();
+                            page.draw();
+                        }
+                        "pixels" => {
+                            let record = records.next().expect("a record");
+                            let want = strips::expand(record.field("rows").expect("rows"));
+                            let shot = page.headless.capture(page.window.into()).expect("shot");
+                            let rect = op[2].as_array().expect("a box");
+                            let [x, y, w, h] = [0, 1, 2, 3]
+                                .map(|i| (rect[i].as_f64().expect("px") * scale) as u32);
+                            let got: strips::Strip = (y..y + h)
+                                .map(|row| {
+                                    (x..x + w)
+                                        .map(|column| {
+                                            let [r, g, b, _] = shot.pixel(column, row);
+                                            [r, g, b]
+                                        })
+                                        .collect()
+                                })
+                                .collect();
+                            let label = format!("{name} {}", text(&op[1]));
+                            if let Some(at_pixel) = strips::differs(&want, &got) {
+                                panic!("{label}: {at_pixel}");
+                            }
+                            worst = worst.max(strips::largest(&want, &got));
+                            compared += 1;
+                        }
+                        other => panic!("op {other}"),
+                    }
+                }
+                page.close();
+            }
+        }
+    }
+    assert!(records.next().is_none(), "records left over");
+    assert!(compared > 0, "nothing compared");
+    println!("spin arrows: {compared} strips, at most {worst} levels off");
 }

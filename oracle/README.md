@@ -1282,7 +1282,10 @@ the host's GPU, and `linux-x86_64` stands for aarch64 as well. A key's `commands
 commands AppKit's key bindings send with it. Offsets and settled pixels reproduce; how far a press
 held on a track goes can differ by a frame, and a fade's begin and end are rounded to 100 and 250 ms.
 `crates/asrs-app/tests/scroll_vectors.rs` replays the vectors. The entry's generator hash also
-covers `scrollersMain` (`BORROWED_INPUTS` in `xtask/src/vectors.rs`).
+covers `scrollersMain` (`BORROWED_INPUTS` in `xtask/src/vectors.rs`). `scroll/arrows` and
+`form/spin-arrows` use the entry on Windows alone, for the buttons' Segoe Fluent Icons arrows at
+rest, hovered and pressed; `spin_buttons.rs` replays the second. Electron's main process prints a
+CRLF before its output there, which `gen` drops.
 
 ## Tooltip recordings
 
