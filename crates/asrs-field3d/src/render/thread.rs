@@ -23,6 +23,9 @@ struct State {
     latest: Option<RenderedFrame>,
     pool: Vec<Vec<u8>>,
     release_at: Option<Instant>,
+    close_device_at: Option<Instant>,
+    reopen: bool,
+    holds_device: bool,
     holds_targets: bool,
     holds_models: bool,
     shutdown: bool,
@@ -59,8 +62,13 @@ impl RenderThread {
         let handle = std::thread::Builder::new()
             .name("field3d-render".into())
             .spawn(move || {
-                let mut renderer = match Renderer::new() {
+                let renderer = match Renderer::new() {
                     Ok(r) => {
+                        thread_shared
+                            .state
+                            .lock()
+                            .expect("render state")
+                            .holds_device = true;
                         let info = r.adapter_info();
                         let _ = ready_tx.send(Ok(format!("{} ({:?})", info.name, info.backend)));
                         r
@@ -70,7 +78,7 @@ impl RenderThread {
                         return;
                     }
                 };
-                run(&thread_shared, &mut renderer, &waker);
+                run(&thread_shared, Some(renderer), &waker);
             })
             .map_err(|e| RenderError::Device(e.to_string()))?;
         let adapter = ready_rx
@@ -87,12 +95,13 @@ impl RenderThread {
         &self.adapter
     }
 
-    /// Latest wins: a frame still waiting is dropped in favour of this one. It also cancels a
-    /// release the thread has not done yet.
+    /// Latest wins: a frame still waiting is dropped in favour of this one. It also cancels the
+    /// releases the thread has not done yet.
     pub fn submit(&self, frame: Frame) {
         let mut state = self.shared.state.lock().expect("render state");
         state.pending = Some(frame);
         state.release_at = None;
+        state.close_device_at = None;
         self.shared.wake_thread.notify_one();
     }
 
@@ -131,8 +140,27 @@ impl RenderThread {
         self.shared.wake_thread.notify_one();
     }
 
+    /// Once no frame came for `delay`, closes the device with everything it holds; the thread
+    /// stays, and the next frame opens a device again.
+    pub fn close_device_after(&self, delay: Duration) {
+        let mut state = self.shared.state.lock().expect("render state");
+        state.close_device_at = Some(Instant::now() + delay);
+        self.shared.wake_thread.notify_one();
+    }
+
+    /// Cancels the releases not done yet, and opens a device again if it was closed, so that
+    /// the next frame does not wait for one.
     pub fn cancel_release(&self) {
-        self.shared.state.lock().expect("render state").release_at = None;
+        let mut state = self.shared.state.lock().expect("render state");
+        state.release_at = None;
+        state.close_device_at = None;
+        state.reopen = true;
+        self.shared.wake_thread.notify_one();
+    }
+
+    /// Whether the thread has a device open.
+    pub fn holds_device(&self) -> bool {
+        self.shared.state.lock().expect("render state").holds_device
     }
 
     /// Whether the GPU still holds models or textures.
@@ -169,7 +197,7 @@ impl Drop for RenderThread {
     }
 }
 
-fn run(shared: &Shared, renderer: &mut Renderer, waker: &dyn Fn()) {
+fn run(shared: &Shared, mut slot: Option<Renderer>, waker: &dyn Fn()) {
     let mut seq = 0;
     loop {
         let (frame, mut buffer) = {
@@ -180,7 +208,9 @@ fn run(shared: &Shared, renderer: &mut Renderer, waker: &dyn Fn()) {
                 }
                 if let Some(frame) = state.pending.take() {
                     #[cfg(feature = "parity")]
-                    if std::mem::take(&mut state.lose_device) {
+                    if std::mem::take(&mut state.lose_device)
+                        && let Some(renderer) = &slot
+                    {
                         renderer.lose_device();
                     }
                     let buffer = state.pool.pop().unwrap_or_default();
@@ -188,56 +218,94 @@ fn run(shared: &Shared, renderer: &mut Renderer, waker: &dyn Fn()) {
                     state.holds_models = true;
                     break (frame, buffer);
                 }
-                match state.release_at {
-                    Some(at) if at <= Instant::now() => {
-                        state.release_at = None;
-                        state.pool = Vec::new();
-                        drop(state);
+                if std::mem::take(&mut state.reopen) && slot.is_none() {
+                    drop(state);
+                    slot = Renderer::new().ok();
+                    state = shared.state.lock().expect("render state");
+                    state.holds_device = slot.is_some();
+                    continue;
+                }
+                let now = Instant::now();
+                if state.close_device_at.is_some_and(|at| at <= now) {
+                    state.close_device_at = None;
+                    state.release_at = None;
+                    state.pool = Vec::new();
+                    drop(state);
+                    drop(slot.take());
+                    state = shared.state.lock().expect("render state");
+                    state.holds_device = false;
+                    state.holds_targets = false;
+                    state.holds_models = false;
+                    continue;
+                }
+                if state.release_at.is_some_and(|at| at <= now) {
+                    state.release_at = None;
+                    state.pool = Vec::new();
+                    drop(state);
+                    if let Some(renderer) = &mut slot {
                         renderer.release_targets();
                         renderer.release_models();
-                        state = shared.state.lock().expect("render state");
-                        state.holds_targets = renderer.holds_targets();
-                        state.holds_models = false;
                     }
+                    state = shared.state.lock().expect("render state");
+                    state.holds_targets = slot.as_ref().is_some_and(Renderer::holds_targets);
+                    state.holds_models = false;
+                    continue;
+                }
+                state = match state
+                    .release_at
+                    .into_iter()
+                    .chain(state.close_device_at)
+                    .min()
+                {
                     Some(at) => {
-                        let wait = at.saturating_duration_since(Instant::now());
-                        state = shared
+                        let wait = at.saturating_duration_since(now);
+                        shared
                             .wake_thread
                             .wait_timeout(state, wait)
                             .expect("render state")
-                            .0;
+                            .0
                     }
-                    None => state = shared.wake_thread.wait(state).expect("render state"),
-                }
+                    None => shared.wake_thread.wait(state).expect("render state"),
+                };
             }
         };
         let start = Instant::now();
         let mut attempts = 1;
-        let timings = loop {
-            let error = match renderer.render(&frame, &mut buffer) {
-                Ok(timings) => break timings,
-                Err(e) if attempts == DEVICE_ATTEMPTS => e,
+        let rendered = loop {
+            let renderer = match &mut slot {
+                Some(renderer) => renderer,
+                None => match Renderer::new() {
+                    Ok(renderer) => slot.insert(renderer),
+                    Err(e) => break Err(e),
+                },
+            };
+            match renderer.render(&frame, &mut buffer) {
+                Ok(timings) => break Ok(timings),
+                Err(e) if attempts == DEVICE_ATTEMPTS => break Err(e),
                 Err(e) => {
                     eprintln!("asrs: 3D renderer: {e}; opening another device");
                     attempts += 1;
-                    match Renderer::new() {
-                        Ok(r) => {
-                            *renderer = r;
-                            continue;
-                        }
-                        Err(e) => e,
-                    }
+                    slot = None;
                 }
-            };
-            eprintln!("asrs: 3D renderer stopped: {error}");
-            shared.state.lock().expect("render state").failure = Some(error.to_string());
-            waker();
-            return;
+            }
+        };
+        let timings = match rendered {
+            Ok(timings) => timings,
+            Err(error) => {
+                eprintln!("asrs: 3D renderer stopped: {error}");
+                let mut state = shared.state.lock().expect("render state");
+                state.failure = Some(error.to_string());
+                state.holds_device = false;
+                drop(state);
+                waker();
+                return;
+            }
         };
         let render_ms = start.elapsed().as_secs_f64() * 1e3;
         seq += 1;
         {
             let mut state = shared.state.lock().expect("render state");
+            state.holds_device = true;
             let previous = state.latest.replace(RenderedFrame {
                 seq,
                 width: frame.options.width.max(1),

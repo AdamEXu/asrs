@@ -63,6 +63,7 @@ in_the_app! {
     a_source_list_scrolls_to_its_end, source_list;
     a_hidden_hub_draws_its_satellite_only_for_changes, hidden;
     a_3d_field_frees_its_targets_when_left_and_its_device_when_closed, field3d;
+    a_3d_field_left_for_long_closes_its_device_and_opens_one_on_return, field3d_device;
 }
 
 #[test]
@@ -285,6 +286,23 @@ impl Page {
         panic!("{what}: {drawn:?}");
     }
 
+    fn holds(&self) -> Option<(bool, bool, bool)> {
+        self.cx.read(|cx| self.frame.read(cx).field3d_holds())
+    }
+
+    #[track_caller]
+    fn wait_for_holds(&mut self, expected: Option<(bool, bool, bool)>, what: &str) {
+        let deadline = std::time::Instant::now() + RELEASE_GRACE * 3;
+        while std::time::Instant::now() < deadline {
+            self.frames(2);
+            if self.holds() == expected {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what}: {:?}", self.holds());
+    }
+
     fn mouse_move(&mut self, x: f32, y: f32) {
         let event = PlatformInput::MouseMove(MouseMoveEvent {
             position: point(px(x), px(y)),
@@ -472,28 +490,22 @@ mod body {
         page.assert_idle("after a smooth scroll");
     }
 
-    pub fn field3d() {
+    fn field3d_page() -> Option<Page> {
         let mut page = Page::start();
         page.select(TabType::Field3d);
         page.settle();
-        let frame = page.frame.clone();
-        let targets = |page: &Page| page.cx.read(|cx| frame.read(cx).field3d_holds());
-        let wait = |page: &mut Page, expected: Option<(bool, bool)>, what: &str| {
-            let deadline = std::time::Instant::now() + RELEASE_GRACE * 3;
-            while std::time::Instant::now() < deadline {
-                page.frames(2);
-                if targets(page) == expected {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            panic!("{what}: {:?}", targets(page));
-        };
-        if targets(&page).is_none() {
+        if page.holds().is_none() {
             eprintln!("skipping: no 3D renderer");
-            return;
+            return None;
         }
-        wait(&mut page, Some((true, true)), "shown");
+        page.wait_for_holds(Some((true, true, true)), "shown");
+        Some(page)
+    }
+
+    pub fn field3d() {
+        let Some(mut page) = field3d_page() else {
+            return;
+        };
         page.message(MainToHub::MoveTab, JsValue::Number(-1.0));
         page.frames(2);
         page.message(MainToHub::MoveTab, JsValue::Number(1.0));
@@ -503,23 +515,67 @@ mod body {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
-            targets(&page),
-            Some((true, true)),
+            page.holds(),
+            Some((true, true, true)),
             "back within the grace period"
         );
         page.message(MainToHub::MoveTab, JsValue::Number(-1.0));
         page.frames(2);
-        assert_eq!(targets(&page), Some((true, true)), "just left");
-        wait(&mut page, Some((false, false)), "left for a while");
+        assert_eq!(page.holds(), Some((true, true, true)), "just left");
+        page.wait_for_holds(Some((true, false, false)), "left for a while");
         page.message(MainToHub::MoveTab, JsValue::Number(1.0));
         page.settle();
         page.message(MainToHub::CloseTab, JsValue::Bool(true));
         let closed = if asrs_field3d::render::keep_device() {
-            Some((false, false))
+            Some((true, false, false))
         } else {
             None
         };
-        wait(&mut page, closed, "closed");
+        page.wait_for_holds(closed, "closed");
+    }
+
+    pub fn field3d_device() {
+        let Some(mut page) = field3d_page() else {
+            return;
+        };
+        let frame = page.frame.clone();
+        page.cx.update(|cx| {
+            frame.update(cx, |frame, _| {
+                frame.set_field3d_device_release(RELEASE_GRACE + Duration::from_secs(2))
+            })
+        });
+        page.message(MainToHub::MoveTab, JsValue::Number(-1.0));
+        page.frames(2);
+        if asrs_field3d::render::keep_device() {
+            page.wait_for_holds(Some((true, false, false)), "left for long");
+            return;
+        }
+        page.wait_for_holds(Some((true, false, false)), "left for a while");
+        page.wait_for_holds(Some((false, false, false)), "left for long");
+        page.message(MainToHub::MoveTab, JsValue::Number(1.0));
+        let shown = std::time::Instant::now();
+        while page.holds().is_none_or(|(device, _, _)| !device) {
+            assert!(
+                shown.elapsed() < RELEASE_GRACE,
+                "shown again: {:?}",
+                page.holds()
+            );
+            page.frames(2);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let window = page.window;
+        page.cx
+            .update_window(window, |_, window, cx| {
+                let size = window.viewport_size();
+                let event = ScrollEvent {
+                    position: point(size.width / 2.0, size.height / 2.0),
+                    delta: ScrollDelta::Lines(point(0.0, -1.0)),
+                    ..ScrollEvent::default()
+                };
+                window.dispatch_event(PlatformInput::Scroll(event), cx)
+            })
+            .expect("the window is open");
+        page.wait_for_holds(Some((true, true, true)), "drawn again");
     }
 
     pub fn hidden() {
