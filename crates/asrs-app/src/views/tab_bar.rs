@@ -162,6 +162,74 @@ pub fn tab(
     )
 }
 
+type IntRect = [i64; 4];
+
+fn enclosed(rect: [f64; 4]) -> IntRect {
+    [
+        rect[0].ceil() as i64,
+        rect[1].ceil() as i64,
+        rect[2].floor() as i64,
+        rect[3].floor() as i64,
+    ]
+}
+
+fn area(rect: IntRect) -> i64 {
+    (rect[2] - rect[0]).max(0) * (rect[3] - rect[1]).max(0)
+}
+
+/// `gfx::MaximumCoveredRect`.
+fn maximum_covered(a: IntRect, b: IntRect) -> IntRect {
+    let mut maximum = if area(b) > area(a) { b } else { a };
+    let [l, t, r, bottom] = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    if l <= r && t <= bottom && (l != r || t != bottom) {
+        let vertical = [l, a[1].min(b[1]), r, a[3].max(b[3])];
+        if area(vertical) > area(maximum) {
+            maximum = vertical;
+        }
+        let horizontal = [a[0].min(b[0]), t, a[2].max(b[2]), bottom];
+        if area(horizontal) > area(maximum) {
+            maximum = horizontal;
+        }
+    }
+    maximum
+}
+
+/// Blink's `text_known_to_be_on_opaque_background` of the bar's paint chunk, which decides
+/// whether the titles keep LCD text in a window that is not opaque. Each title's text must lie in
+/// the largest rect its backgrounds and those before it are known to cover. A rounded title
+/// shrinks its background inside its border and insets it for the radius, so it never joins
+/// its neighbours. `edges` are the titles' snapped left and right edges.
+fn titles_on_opaque_backgrounds(edges: &[(f32, f32)]) -> bool {
+    const BORDER: f64 = 1.0;
+    let radius_inset = (10.0 - BORDER) * 0.3;
+    let mut covered: IntRect = [0; 4];
+    edges.iter().enumerate().all(|(i, &(left, right))| {
+        let (left, right) = (f64::from(left), f64::from(right));
+        let (first, last) = (i == 0, i + 1 == edges.len());
+        let background = if first || last {
+            enclosed([
+                left + BORDER + if first { radius_inset } else { 0.0 },
+                BORDER + radius_inset,
+                right - BORDER - if last { radius_inset } else { 0.0 },
+                TAB_HEIGHT - BORDER - radius_inset,
+            ])
+        } else {
+            enclosed([left, 0.0, right, TAB_HEIGHT])
+        };
+        covered = maximum_covered(covered, background);
+        let text = enclosed([left + TAB_INSET, 6.0, right - TAB_INSET, TAB_HEIGHT - 6.0]);
+        covered[0] <= text[0]
+            && covered[1] <= text[1]
+            && covered[2] >= text[2]
+            && covered[3] >= text[3]
+    })
+}
+
 /// `titleElement`'s focus: its handle and whether it takes the outline.
 pub fn title_focus(index: usize, window: &mut Window, cx: &mut App) -> FocusRing {
     FocusRing::of(("tab-title", index), None, window, cx)
@@ -187,11 +255,19 @@ pub fn titles(
         .overflow_hidden();
     let count = elements.len();
     let mut ring = None;
+    let place = |x| place_in(geometry.bar[0], x, geometry.device_pixel_ratio);
+    let edges: Vec<(f32, f32)> = (0..count)
+        .map(|i| {
+            let x = geometry.left_of(i) - geometry.scroll_left;
+            let width = geometry.widths.get(i).copied().unwrap_or(0.0);
+            (place(x).0, place(x + width).0)
+        })
+        .collect();
+    let opaque = titles_on_opaque_backgrounds(&edges);
     for (i, element) in elements.iter().enumerate() {
         let x = geometry.left_of(i) - geometry.scroll_left;
         let width = geometry.widths.get(i).copied().unwrap_or(0.0);
         // Blink snaps the title's edges in the window; GPUI would round its width.
-        let place = |x| place_in(geometry.bar[0], x, geometry.device_pixel_ratio);
         let ((left, dx), (right, _)) = (place(x), place(x + width));
         let (first, last) = (i == 0, i + 1 == count);
         let mut title = tab(element, right - left, dx, first, last, dark, text_color)
@@ -222,7 +298,11 @@ pub fn titles(
                 .track_focus(&focus.handle)
                 .on_key_down(move |event, window, cx| on_key(i, event, window, cx));
         }
-        row = row.child(text::opaque_background(false, title));
+        row = if opaque {
+            row.child(text::opaque_background(false, title))
+        } else {
+            row.child(title)
+        };
     }
     let overflows = geometry.scroll_width() > geometry.client_width();
     scroller(overflows, row.children(ring)).into_any_element()
