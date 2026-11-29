@@ -1153,10 +1153,14 @@ fn run_vector(paths: &Paths, vector: &Vector<'_>) -> Result<String> {
         Kind::Entry { .. } => {
             let entry = vector.spec.entry();
             let text = oracle::pipe(&mut command, input)?;
-            for (i, line) in text.lines().enumerate() {
+            // An Electron main process that an entry starts on Windows prints a CRLF first.
+            let mut kept = String::with_capacity(text.len());
+            for (i, line) in text.lines().filter(|l| !l.is_empty()).enumerate() {
                 json::parse(line).map_err(|e| format!("{entry} output line {}: {e}", i + 1))?;
+                kept.push_str(line);
+                kept.push('\n');
             }
-            Ok(text)
+            Ok(kept)
         }
         Kind::Fn { requests } => {
             let request_text = String::from_utf8(input.clone()).map_err(|e| e.to_string())?;

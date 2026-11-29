@@ -587,7 +587,8 @@ fn windows_arrows() {
     }
     let mut headless = HeadlessCapture::new(Arc::new(())).expect("headless");
     let ([offsets, strips, _], worst) = replay(&mut headless, "scroll/arrows");
-    assert!(strips > 0, "scroll/arrows: nothing compared");
+    let compared = strips;
+    assert!(compared > 0, "scroll/arrows: nothing compared");
     println!("scroll/arrows: {offsets} offsets, {strips} strips, at most {worst} levels off");
     println!("scroll_vectors: ok");
 }
@@ -614,7 +615,8 @@ fn main() {
             continue;
         }
         let ([offsets, strips, fades], _) = replay(&mut headless, id);
-        assert!(offsets + fades > 0, "{id}: nothing compared");
+        let compared = offsets + fades;
+        assert!(compared > 0, "{id}: nothing compared");
         println!("{id}: {offsets} offsets, {strips} strips, {fades} fades");
     }
     if mac {
