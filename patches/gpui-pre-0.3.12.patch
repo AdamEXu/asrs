@@ -175,7 +175,22 @@ diff --git a/src/text_system.rs b/src/text_system.rs
  mod font_fallbacks;
  mod font_features;
  mod line;
-@@ -236,6 +237,7 @@
+@@ -25,12 +26,13 @@
+ use smallvec::{SmallVec, smallvec};
+ use std::{
+     borrow::Cow,
+-    cell::Cell,
++    cell::{Cell, RefCell},
+     cmp,
+     collections::VecDeque,
+     fmt::{Debug, Display, Formatter},
+     hash::{Hash, Hasher},
+     ops::{Deref, DerefMut, Range},
++    rc::Rc,
+     sync::{
+         Arc,
+         atomic::{AtomicUsize, Ordering},
+@@ -236,6 +238,7 @@
      wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
      fallback_font_stack: SmallVec<[Font; 2]>,
      font_generation: Arc<AtomicUsize>,
@@ -183,7 +198,7 @@ diff --git a/src/text_system.rs b/src/text_system.rs
      missing_glyph_reporter: Arc<MissingGlyphReporter>,
      missing_glyph_receiver: Mutex<Option<MissingGlyphReceiver>>,
  }
-@@ -272,6 +274,7 @@
+@@ -272,6 +275,7 @@
                  font("Arial"), // macOS, Windows
              ],
              font_generation: Arc::default(),
@@ -191,7 +206,7 @@ diff --git a/src/text_system.rs b/src/text_system.rs
              missing_glyph_reporter: Arc::new(MissingGlyphReporter {
                  generation: missing_glyph_generation.clone(),
                  sender,
-@@ -288,18 +291,28 @@
+@@ -288,18 +292,28 @@
      ///
      /// Includes fonts registered with [`Self::add_fonts`].
      pub fn all_font_names(&self) -> Vec<String> {
@@ -221,6 +236,65 @@ diff --git a/src/text_system.rs b/src/text_system.rs
          self.font_ids_by_font.write().clear();
          self.missing_glyph_reporter.reset();
          self.font_generation.fetch_add(1, Ordering::Release);
+@@ -629,11 +643,15 @@
+     }
+ }
+ 
++/// Moves the glyphs of a line [`WindowTextSystem::shape_line`] shaped from the given text.
++pub type GlyphPlacement = Rc<dyn Fn(&str, &mut LineLayout)>;
++
+ /// The GPUI text layout subsystem.
+ #[derive(Deref)]
+ pub struct WindowTextSystem {
+     line_layout_cache: LineLayoutCache,
+     font_runs_buffer: Cell<Vec<FontRun>>,
++    glyph_placement: RefCell<Option<GlyphPlacement>>,
+     #[deref]
+     text_system: Arc<TextSystem>,
+ }
+@@ -647,10 +665,20 @@
+                 text_system.font_generation.clone(),
+             ),
+             font_runs_buffer: Cell::default(),
++            glyph_placement: RefCell::default(),
+             text_system,
+         }
+     }
+ 
++    /// Passes every line [`Self::shape_line`] shapes from now on to `placement`, until it is
++    /// replaced, and returns the one it replaces.
++    pub fn replace_glyph_placement(
++        &self,
++        placement: Option<GlyphPlacement>,
++    ) -> Option<GlyphPlacement> {
++        self.glyph_placement.replace(placement)
++    }
++
+     pub(crate) fn layout_index(&self) -> LineLayoutIndex {
+         self.line_layout_cache.layout_index()
+     }
+@@ -701,7 +729,20 @@
+             });
+         }
+ 
+-        let layout = self.layout_line(&text, font_size, runs, force_width);
++        let mut layout = self.layout_line(&text, font_size, runs, force_width);
++        let placement = self.glyph_placement.borrow().clone();
++        if let Some(place) = placement {
++            let mut placed = LineLayout {
++                font_size: layout.font_size,
++                width: layout.width,
++                ascent: layout.ascent,
++                descent: layout.descent,
++                runs: layout.runs.clone(),
++                len: layout.len,
++            };
++            place(&text, &mut placed);
++            layout = Arc::new(placed);
++        }
+ 
+         ShapedLine {
+             layout,
 diff --git a/src/util.rs b/src/util.rs
 --- a/src/util.rs
 +++ b/src/util.rs

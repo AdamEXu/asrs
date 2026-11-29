@@ -25,9 +25,9 @@ use asrs_canvas::text::{Family, FixedAdvance, TextBackend, platform_backend};
 use gpui_kit::base::input::InputState;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, Element, ElementId, Entity,
-    Global, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Refineable,
-    RenderImage, Rgba, Scene, SharedString, Style, StyleRefinement, Styled, Window, WindowId, fill,
-    point, px, size,
+    Global, GlobalElementId, GlyphPlacement, InspectorElementId, IntoElement, LayoutId, LineLayout,
+    Pixels, Refineable, RenderImage, Rgba, Scene, SharedString, Style, StyleRefinement, Styled,
+    Window, WindowId, fill, point, px, size,
 };
 use image::{Frame, RgbaImage};
 
@@ -623,6 +623,124 @@ impl Element for TextLayer {
         if let (Some(mark), Some(backdrop)) = (own, system.backdrop(window)) {
             backdrop.own_until(mark, end);
         }
+    }
+}
+
+/// Lays `child` out with the lines GPUI shapes from `text` moved to where [`Text`] draws `text` in
+/// `font`, for an editor that draws none of its own: its caret, hit testing and scroll then follow
+/// the drawn text. Linux only, where fontconfig's hinting can round the drawn advances.
+pub fn as_drawn(
+    cx: &mut App,
+    font: &FontSpec,
+    text: &str,
+    scale: f32,
+    child: impl IntoElement,
+) -> AsDrawn {
+    let placement = cfg!(target_os = "linux").then(|| {
+        let system = cx.default_global::<TextSystem>();
+        let carets = caret::carets(system.backend.as_mut(), font, text, scale);
+        let text = text.to_owned();
+        let place: GlyphPlacement = Rc::new(move |shaped: &str, line: &mut LineLayout| {
+            if shaped != text {
+                return;
+            }
+            let x_at = |index: usize| {
+                let after = carets.partition_point(|&(byte, _)| byte <= index);
+                let (_, x) = carets.get(after.checked_sub(1)?)?;
+                Some(px(x / scale))
+            };
+            for glyph in line.runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+                if let Some(x) = x_at(glyph.index) {
+                    glyph.position.x = x;
+                }
+            }
+            if let Some(width) = x_at(text.len()) {
+                line.width = width;
+            }
+        });
+        place
+    });
+    AsDrawn {
+        placement,
+        child: child.into_any_element(),
+    }
+}
+
+pub struct AsDrawn {
+    placement: Option<GlyphPlacement>,
+    child: AnyElement,
+}
+
+impl AsDrawn {
+    fn placed<R>(
+        &mut self,
+        window: &mut Window,
+        f: impl FnOnce(&mut AnyElement, &mut Window) -> R,
+    ) -> R {
+        let text_system = window.text_system().clone();
+        let outer = text_system.replace_glyph_placement(self.placement.clone());
+        let result = f(&mut self.child, window);
+        text_system.replace_glyph_placement(outer);
+        result
+    }
+}
+
+impl IntoElement for AsDrawn {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for AsDrawn {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (
+            self.placed(window, |child, w| child.request_layout(w, cx)),
+            (),
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.placed(window, |child, w| child.prepaint(w, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.placed(window, |child, w| child.paint(w, cx));
     }
 }
 

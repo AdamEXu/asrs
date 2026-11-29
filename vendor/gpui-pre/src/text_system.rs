@@ -26,12 +26,13 @@ use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
 use std::{
     borrow::Cow,
-    cell::Cell,
+    cell::{Cell, RefCell},
     cmp,
     collections::VecDeque,
     fmt::{Debug, Display, Formatter},
     hash::{Hash, Hasher},
     ops::{Deref, DerefMut, Range},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -642,11 +643,15 @@ impl TextSystem {
     }
 }
 
+/// Moves the glyphs of a line [`WindowTextSystem::shape_line`] shaped from the given text.
+pub type GlyphPlacement = Rc<dyn Fn(&str, &mut LineLayout)>;
+
 /// The GPUI text layout subsystem.
 #[derive(Deref)]
 pub struct WindowTextSystem {
     line_layout_cache: LineLayoutCache,
     font_runs_buffer: Cell<Vec<FontRun>>,
+    glyph_placement: RefCell<Option<GlyphPlacement>>,
     #[deref]
     text_system: Arc<TextSystem>,
 }
@@ -660,8 +665,18 @@ impl WindowTextSystem {
                 text_system.font_generation.clone(),
             ),
             font_runs_buffer: Cell::default(),
+            glyph_placement: RefCell::default(),
             text_system,
         }
+    }
+
+    /// Passes every line [`Self::shape_line`] shapes from now on to `placement`, until it is
+    /// replaced, and returns the one it replaces.
+    pub fn replace_glyph_placement(
+        &self,
+        placement: Option<GlyphPlacement>,
+    ) -> Option<GlyphPlacement> {
+        self.glyph_placement.replace(placement)
     }
 
     pub(crate) fn layout_index(&self) -> LineLayoutIndex {
@@ -714,7 +729,20 @@ impl WindowTextSystem {
             });
         }
 
-        let layout = self.layout_line(&text, font_size, runs, force_width);
+        let mut layout = self.layout_line(&text, font_size, runs, force_width);
+        let placement = self.glyph_placement.borrow().clone();
+        if let Some(place) = placement {
+            let mut placed = LineLayout {
+                font_size: layout.font_size,
+                width: layout.width,
+                ascent: layout.ascent,
+                descent: layout.descent,
+                runs: layout.runs.clone(),
+                len: layout.len,
+            };
+            place(&text, &mut placed);
+            layout = Arc::new(placed);
+        }
 
         ShapedLine {
             layout,
