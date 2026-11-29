@@ -10,6 +10,10 @@
 //! `cargo xtask oracle setup`); skipped under `ASRS_CI=1` and off Windows. It moves the pointer.
 
 #[cfg(windows)]
+#[path = "support/list_look.rs"]
+mod list_look;
+
+#[cfg(windows)]
 mod desktop {
     use std::cell::{Cell, RefCell};
     use std::io::{BufRead, BufReader, Write as _};
@@ -62,6 +66,7 @@ app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: "App", submenu: [{ label: "Item" }] }]));
   const parent = new BrowserWindow({ x: 60, y: 420, width: 1100, height: 650 });
   let win = null;
+  let list = null;
   let blurs = 0;
   out("ready " + process.versions.electron);
   readline.createInterface({ input: socket }).on("line", async (line) => {
@@ -119,6 +124,30 @@ app.whenReady().then(() => {
       win.focus();
       await wait(600);
       out("select " + JSON.stringify([id(win)]));
+    } else if (request.op === "listSelect") {
+      list = new BrowserWindow({ x: request.x, y: request.y, width: 700, height: 300, show: false });
+      list.setMenu(null);
+      await list.loadURL("data:text/html," + encodeURIComponent(request.html));
+      list.show();
+      await wait(900);
+      list.focus();
+      await wait(600);
+      const rect = await list.webContents.executeJavaScript(
+        "(() => { const s = document.querySelector('select'); s.focus(); const r = s.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })()"
+      );
+      await wait(600);
+      const content = list.getContentBounds();
+      out("listSelect " + JSON.stringify([content.x + rect[0], content.y + rect[1], rect[2], rect[3]]));
+    } else if (request.op === "listKey") {
+      for (const type of ["keyDown", "keyUp"]) {
+        list.webContents.sendInputEvent({ type, keyCode: request.key, modifiers: request.modifiers });
+      }
+      await wait(1500);
+      out("listKey");
+    } else if (request.op === "closeSelect") {
+      list.destroy();
+      await wait(300);
+      out("closeSelect");
     } else if (request.op === "blurs") {
       out("blurs " + JSON.stringify([blurs]));
     } else if (request.op === "tooltip") {
@@ -1496,6 +1525,28 @@ app.whenReady().then(() => {
         let _ = std::fs::remove_dir_all(&out);
     }
 
+    /// Each case of [`list_look`](super::list_look) in upstream's Electron and in the port.
+    async fn list_look(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
+        use super::list_look::{self, CLOSE, OPEN, Shots, below, cases, compare};
+        probe::warp_cursor(2800.0, 1700.0);
+        for case in cases() {
+            let anchor = electron.numbers(cx, &case.request(), "listSelect ").await;
+            let (x, bottom) = (anchor[0], anchor[1] + anchor[3]);
+            let closed = below(x, bottom, 1.0);
+            electron.request(cx, OPEN, "listKey").await;
+            let open = below(x, bottom, 1.0);
+            electron.request(cx, list_look::DOWN, "listKey").await;
+            let down = below(x, bottom, 1.0);
+            electron.request(cx, list_look::ESCAPE, "listKey").await;
+            electron.request(cx, CLOSE, "closeSelect").await;
+            let theirs = Shots { closed, open, down };
+            let ours = list_look::ours(cx, &case, anchor[3], 1.0, [DOWN, ESCAPE]).await;
+            for (name, ok, detail) in compare(&case, &theirs, &ours) {
+                report.check(&name, ok, detail);
+            }
+        }
+    }
+
     pub fn capture(out: &str) {
         let root = vectors::workspace_root();
         let scenario = root.join("parity/scenarios/hub-empty.json");
@@ -1526,9 +1577,20 @@ app.whenReady().then(() => {
                     .update(|cx| windows::open_hub(cx, None, blank))
                     .expect("hub");
                 sleep(cx, 1500).await;
+                if std::env::var("ASRS_DESKTOP_ONLY").as_deref() == Ok("list-look") {
+                    list_look(cx, &electron, &mut report).await;
+                    println!(
+                        "windows desktop: {} passed, {} failed {:?}",
+                        report.passed,
+                        report.failed.len(),
+                        report.failed
+                    );
+                    std::process::exit(i32::from(!report.failed.is_empty()));
+                }
                 captions(cx, &electron, &mut report).await;
                 menus(cx, &mut report, hub).await;
                 lists(cx, &electron, &mut report, (hub, &hub_view)).await;
+                list_look(cx, &electron, &mut report).await;
                 accelerators(cx, &mut report, hub).await;
                 wheel(cx, &electron, &mut report).await;
                 aspects(cx, &electron, &mut report).await;
