@@ -1724,6 +1724,9 @@ app.whenReady().then(() => {
                 if only_lists {
                     list_look(cx, &electron, &mut report).await;
                 } else if only_tooltips {
+                    cx.update(|cx| windows::open_hub(cx, None, blank))
+                        .expect("hub");
+                    sleep(cx, 1500).await;
                     tooltips(cx, &electron, &mut report).await;
                 } else if !only_touch {
                     let (hub, hub_view) = cx
