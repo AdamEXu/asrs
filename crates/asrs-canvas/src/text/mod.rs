@@ -186,6 +186,10 @@ impl<T: TextBackend + ?Sized> TextBackend for Box<T> {
         (**self).metrics(font)
     }
 
+    fn family_name(&mut self, font: &FontSpec) -> Option<String> {
+        (**self).family_name(font)
+    }
+
     fn fallback_metrics(&mut self, glyph: Glyph, zoom: f32) -> Option<FontMetrics> {
         (**self).fallback_metrics(glyph, zoom)
     }

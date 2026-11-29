@@ -751,7 +751,7 @@ pub fn gpui_family(cx: &mut App, font: &FontSpec) -> SharedString {
     if let Some(family) = system.gpui_families.get(&key) {
         return family.clone();
     }
-    let family = match system.backend.family_name(font) {
+    let family: SharedString = match system.backend.family_name(font) {
         Some(family) => family.into(),
         None if font.family == Family::Arial => "Arial".into(),
         None => ".SystemUIFont".into(),
