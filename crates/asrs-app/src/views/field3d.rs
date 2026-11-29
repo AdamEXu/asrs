@@ -71,6 +71,10 @@ const SELECT_HEIGHT: f64 = 24.0;
 const MOUSE_POINTER_ID: i32 = 1;
 /// How long a 3D view stays hidden before the GPU lets go of what it holds for it.
 pub const RELEASE_GRACE: Duration = Duration::from_secs(10);
+/// How long a 3D view stays hidden before its device closes too: the five minutes after which
+/// Chromium treats a hidden page as long hidden and throttles its timers to once a minute
+/// (intensive wake up throttling). Chromium itself never loses a hidden page's WebGL context.
+pub const DEVICE_RELEASE: Duration = Duration::from_secs(5 * 60);
 
 /// The directory holding upstream's `www`, which `TextureLoader` URLs (`../www/...`) resolve
 /// against.
@@ -335,6 +339,7 @@ pub struct Field3dViews {
     /// Whether the thread was told to free its targets and got neither a frame nor the tab back
     /// since.
     released: bool,
+    device_release: Option<Duration>,
     in_flight: Option<InFlight>,
     queued: Option<(usize, Frame)>,
     wake: Option<(async_channel::Sender<()>, Task<()>)>,
@@ -783,12 +788,22 @@ impl<H: FrameHost> HubFrame<H> {
         self.field3d.busy()
     }
 
-    /// Whether the 3D render thread holds render targets and models; `None` without one.
-    pub fn field3d_holds(&self) -> Option<(bool, bool)> {
+    /// Whether the 3D render thread holds a device, render targets and models; `None` without
+    /// one.
+    pub fn field3d_holds(&self) -> Option<(bool, bool, bool)> {
         match &self.field3d.thread {
-            Some(Ok(thread)) => Some((thread.holds_targets(), thread.holds_models())),
+            Some(Ok(thread)) => Some((
+                thread.holds_device(),
+                thread.holds_targets(),
+                thread.holds_models(),
+            )),
             _ => None,
         }
+    }
+
+    /// Replaces `DEVICE_RELEASE` from the next time the 3D tab is left.
+    pub fn set_field3d_device_release(&mut self, delay: Duration) {
+        self.field3d.device_release = Some(delay);
     }
 
     fn wake_sender(&mut self, cx: &mut Context<'_, Self>) -> async_channel::Sender<()> {
@@ -993,6 +1008,9 @@ impl<H: FrameHost> HubFrame<H> {
         if hidden && !views.released && views.in_flight.is_none() {
             views.released = true;
             thread.release_after(RELEASE_GRACE);
+            if !asrs_field3d::render::keep_device() {
+                thread.close_device_after(views.device_release.unwrap_or(DEVICE_RELEASE));
+            }
         } else if !hidden && views.released {
             views.released = false;
             thread.cancel_release();

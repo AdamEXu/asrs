@@ -479,6 +479,64 @@ fn released_targets_come_back_with_the_same_pixels() {
     thread.cancel_release();
 }
 
+#[test]
+fn a_closed_device_opens_again_with_the_same_pixels() {
+    let Some(_gpu) = renderer() else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let thread = RenderThread::spawn(move || {
+        let _ = tx.send(());
+    })
+    .expect("render thread");
+    let geometry = Geometry::new(sphere());
+    let (mut scene, mut camera) = scene_with_box_at(0.0);
+    let root = scene.root;
+    let sphere_id = scene.add_mesh(
+        root,
+        Mesh::new(geometry.clone(), Arc::new(PhongMaterial::new())),
+    );
+    scene.graph.object_mut(sphere_id).position = Vector3::new(2.0, 0.0, 0.0);
+    let options = FrameOptions::new(f64::from(W), f64::from(H), 1.0, true);
+    let frame = build_frame(&mut scene, &mut camera, options);
+    let present = || {
+        thread.submit(frame.clone());
+        rx.recv_timeout(Duration::from_secs(20)).expect("woken");
+        assert_eq!(thread.failure(), None);
+        thread.take().expect("a frame").bgra
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..2000 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what}");
+    };
+    let before = present();
+    assert!(thread.holds_device());
+    until("spooled", &|| !geometry.is_in_memory());
+
+    thread.release_after(Duration::ZERO);
+    thread.close_device_after(Duration::from_millis(200));
+    until("released", &|| !thread.holds_targets() && !thread.holds_models());
+    assert!(thread.holds_device());
+    until("closed", &|| !thread.holds_device());
+    assert!(!thread.holds_targets() && !thread.holds_models());
+    assert_eq!(before, present());
+    assert!(thread.holds_device() && thread.holds_targets() && thread.holds_models());
+
+    thread.close_device_after(Duration::from_millis(200));
+    thread.cancel_release();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(thread.holds_device());
+    thread.close_device_after(Duration::from_millis(200));
+    assert_eq!(before, present());
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(thread.holds_device());
+}
+
 fn sphere() -> BufferGeometry {
     primitives::sphere_geometry(
         1.5,
