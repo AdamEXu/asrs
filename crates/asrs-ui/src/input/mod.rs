@@ -22,6 +22,7 @@ pub use native::{
 pub use segmented::{Segment, SegmentedControl, segment_boxes};
 #[cfg(feature = "parity")]
 pub use select::ScriptedSelectKeys;
+pub(crate) use select::composite_masks;
 pub use select::{
     Select, SelectEvent, SelectGeometry, SelectItem, SelectKey, SelectKeys, SelectModel,
     SelectState, SelectStep, geometry as select_geometry, paint_select, popup_menu, select_key,

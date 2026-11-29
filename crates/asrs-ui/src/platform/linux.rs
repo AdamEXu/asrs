@@ -13,10 +13,7 @@ use gpui_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub(super) use super::fallback::*;
-use super::{
-    MenuPath, PIXELS_PER_WHEEL_TICK, PopupEntry, PopupMenu, SelectMenu, SelectMenuItemKind,
-    WheelDelta,
-};
+use super::{MenuPath, PIXELS_PER_WHEEL_TICK, PopupMenu, SelectMenu, WheelDelta};
 use crate::menu::{CloseHandler, ListStyle, MenuView, Placement};
 
 pub(super) mod probe;
@@ -147,29 +144,7 @@ pub(super) fn select_popup(
 ) {
     let px = |v: f64| px(v as f32);
     let anchor = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
-    let list = ListStyle {
-        min_width: width as f32,
-        selected: menu.selected,
-        groups: menu
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.kind == SelectMenuItemKind::Group)
-            .map(|(i, _)| i)
-            .collect(),
-    };
-    let mut popup = PopupMenu::new();
-    for (i, item) in menu.items.into_iter().enumerate() {
-        popup = match item.kind {
-            SelectMenuItemKind::Separator => popup.separator(),
-            kind => popup.entry(
-                // The label is text, in which `&` marks nothing.
-                PopupEntry::new(item.label.replace('&', "&&"))
-                    .enabled(item.enabled && kind == SelectMenuItemKind::Option)
-                    .checked(menu.selected == Some(i)),
-            ),
-        };
-    }
+    let (popup, list) = crate::menu::select_list(menu, width as f32);
     show(window, cx, popup, anchor, Some(list), move |path, cx| {
         on_close(path.and_then(|path| path.first().copied()), cx);
     });

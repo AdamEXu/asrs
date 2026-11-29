@@ -17,9 +17,14 @@ use gpui_kit::{
     WindowOptions, anchored, canvas, deferred, div, point, px, rgb, size,
 };
 
-use crate::platform::{self, MenuPath, PopupEntry, PopupItem, PopupMenu};
-use crate::text::{Text, TextStyle};
+use crate::platform::{self, MenuPath, PopupEntry, PopupItem, PopupMenu, SelectMenu};
+use crate::scroll::{Extent, Request, Scrollbars, scrollbars};
+use crate::text::{FontSpec, Text, TextStyle};
 use crate::theme::Appearance;
+
+pub mod list;
+
+use list::ListLayout;
 
 pub const ROW_HEIGHT: f32 = 22.0;
 pub const SEPARATOR_HEIGHT: f32 = 9.0;
@@ -30,7 +35,6 @@ pub const LABEL_INSET: f32 = 24.0;
 pub const TRAILING_INSET: f32 = 24.0;
 const SHORTCUT_GAP: f32 = 24.0;
 pub const MIN_WIDTH: f32 = 120.0;
-const GROUP_FONT: &str = "bold 13px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont";
 const FONT: &str = "13px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont";
 
 /// Called once when the menu closes: with the chosen entry's path, or `None` when dismissed.
@@ -39,8 +43,6 @@ pub type CloseHandler = Rc<dyn Fn(Option<MenuPath>, &mut Window, &mut App)>;
 /// How far the pointer moves over a menu before a button release chooses an entry: the release
 /// of the press that opened the menu chooses nothing.
 const ARM_DISTANCE: f32 = 4.0;
-/// The most rows a select list shows, which is also how far its page keys go, less one.
-const LIST_ROWS: usize = 20;
 const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_secs(1);
 /// How far a submenu overlaps its parent.
 const SUBMENU_OVERLAP: f32 = 2.0;
@@ -107,14 +109,35 @@ pub enum Placement {
     Anchored(AnyWindowHandle, Bounds<Pixels>),
 }
 
-/// A select list's differences from a menu.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// A select list's differences from a menu: it is drawn as Chromium's list picker.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ListStyle {
+    /// The select's width, which the list is at least.
     pub min_width: f32,
     /// The entry highlighted as the list opens.
     pub selected: Option<usize>,
-    /// The `<optgroup>` labels.
-    pub groups: Vec<usize>,
+    pub items: Vec<list::Item>,
+    pub font: FontSpec,
+}
+
+/// The menu a select list's keys and choices work on, one entry per item, and how it looks.
+pub fn select_list(menu: SelectMenu, min_width: f32) -> (PopupMenu, ListStyle) {
+    let list = ListStyle {
+        min_width,
+        selected: menu.selected,
+        items: list::items(&menu),
+        font: menu.font,
+    };
+    let mut popup = PopupMenu::new();
+    for (i, item) in menu.items.into_iter().enumerate() {
+        let enabled = item.enabled && item.kind == platform::SelectMenuItemKind::Option;
+        popup = popup.entry(
+            PopupEntry::new(list.items[i].label.clone())
+                .enabled(enabled)
+                .checked(menu.selected == Some(i)),
+        );
+    }
+    (popup, list)
 }
 
 fn label_style() -> TextStyle {
@@ -160,14 +183,6 @@ pub fn menu_size(cx: &mut App, menu: &PopupMenu, scale: f32) -> (f32, f32) {
     )
 }
 
-fn row_bottom(menu: &PopupMenu, index: usize) -> f32 {
-    PADDING
-        + visible_items(menu)
-            .take_while(|(i, _)| *i <= index)
-            .map(|(_, item)| row_height(item))
-            .sum::<f32>()
-}
-
 fn selectable(entry: &PopupEntry) -> bool {
     entry.visible && entry.enabled
 }
@@ -190,6 +205,10 @@ pub struct MenuView {
     on_close: CloseHandler,
     own_window: Option<AnyWindowHandle>,
     list: Option<ListStyle>,
+    list_layout: Option<Rc<ListLayout>>,
+    /// How far a select list is scrolled, in device px.
+    list_scroll: i32,
+    bars: Scrollbars,
     /// The entry keys chose in a select list, which closing it keeps.
     provisional: Option<usize>,
     typed: String,
@@ -221,6 +240,9 @@ impl MenuView {
             on_close,
             own_window: None,
             list: None,
+            list_layout: None,
+            list_scroll: 0,
+            bars: Scrollbars::default(),
             provisional: None,
             typed: String::new(),
             typed_at: None,
@@ -300,11 +322,13 @@ impl MenuView {
         cx: &mut App,
         on_close: CloseHandler,
     ) -> Option<(AnyWindowHandle, Entity<MenuView>)> {
-        let (width, height) = menu_size(cx, &menu, scale);
-        let width = width.max(list.as_ref().map_or(0.0, |list| list.min_width));
-        let height = match &list {
-            Some(_) => height.min(2.0 * PADDING + LIST_ROWS as f32 * ROW_HEIGHT),
-            None => height,
+        let layout = list.as_ref().map(|list| {
+            let items = list.items.clone();
+            Rc::new(ListLayout::new(cx, items, list.font, list.min_width, scale))
+        });
+        let (width, height) = match &layout {
+            Some(layout) => layout.size(),
+            None => menu_size(cx, &menu, scale),
         };
         let monitor = match placement {
             Placement::Screen(_, monitor) => monitor,
@@ -351,6 +375,7 @@ impl MenuView {
                 )
             }
         };
+        let list = list.map(|list| (list, layout));
         Self::open_at(menu, prefix, kind, bounds, monitor, list, cx, on_close)
     }
 
@@ -361,7 +386,7 @@ impl MenuView {
         kind: WindowKind,
         bounds: Bounds<Pixels>,
         monitor: Option<Bounds<Pixels>>,
-        list: Option<ListStyle>,
+        list: Option<(ListStyle, Option<Rc<ListLayout>>)>,
         cx: &mut App,
         on_close: CloseHandler,
     ) -> Option<(AnyWindowHandle, Entity<MenuView>)> {
@@ -387,14 +412,15 @@ impl MenuView {
             let view = cx.new(|cx| {
                 let mut view = MenuView::new(menu, prefix, host, on_close, cx);
                 view.own_window = Some(window.window_handle());
-                view.highlighted = list.as_ref().and_then(|list| list.selected);
-                view.list = list;
-                view.monitor = monitor;
-                if let Some(index) = view.highlighted {
-                    let hidden = px(row_bottom(&view.menu, index)) - bounds.size.height;
-                    let offset = point(px(0.0), -hidden.max(px(0.0)));
-                    view.scroll.set_offset(offset);
+                if let Some((list, layout)) = list {
+                    view.highlighted = list.selected;
+                    view.list = Some(list);
+                    if let (Some(layout), Some(index)) = (&layout, view.highlighted) {
+                        view.list_scroll = layout.scroll_to_bottom(index);
+                    }
+                    view.list_layout = layout;
                 }
+                view.monitor = monitor;
                 if host == Host::PopUpWindow {
                     view.screen = Some(bounds);
                 }
@@ -690,7 +716,10 @@ impl MenuView {
     fn highlight(&mut self, index: usize, cx: &mut Context<'_, Self>) {
         self.highlighted = Some(index);
         self.provisional = self.list.as_ref().map(|_| index);
-        self.scroll_to(index);
+        match &self.list_layout {
+            Some(layout) => self.list_scroll = layout.scroll_into_view(index, self.list_scroll),
+            None => self.scroll_to(index),
+        }
         cx.notify();
     }
 
@@ -731,7 +760,7 @@ impl MenuView {
     fn page(&mut self, forward: bool, cx: &mut Context<'_, Self>) {
         let candidates = self.candidates();
         let mut rows: Vec<usize> = visible_items(&self.menu).map(|(i, _)| i).collect();
-        let page = rows.len().min(LIST_ROWS).saturating_sub(1);
+        let page = rows.len().min(list::ROWS).saturating_sub(1);
         if !forward {
             rows.reverse();
         }
@@ -848,16 +877,7 @@ impl MenuView {
         } else {
             (None, appearance.pick(0x9a9a9a, 0x7a7a7a))
         };
-        let group = self
-            .list
-            .as_ref()
-            .is_some_and(|list| list.groups.contains(&index));
-        let text = if group { theme.text } else { text };
-        let style = if group {
-            TextStyle::from_css([("font", GROUP_FONT), ("white-space", "pre")]).expect("menu font")
-        } else {
-            label_style()
-        };
+        let style = label_style();
         let label = platform::native_menu_label(&entry.label);
         let mut row = div()
             .id(("menu-row", index))
@@ -931,6 +951,144 @@ impl MenuView {
     }
 }
 
+impl MenuView {
+    fn list_row(&self, position: Point<Pixels>, scale: f32) -> Option<usize> {
+        let layout = self.list_layout.as_ref()?;
+        let (x, y) = (f32::from(position.x) * scale, f32::from(position.y) * scale);
+        layout.row_at(x, y, self.list_scroll)
+    }
+
+    fn set_list_scroll(&mut self, to: i32, cx: &mut Context<'_, Self>) {
+        let Some(layout) = &self.list_layout else {
+            return;
+        };
+        let to = to.clamp(0, layout.max_scroll());
+        if to != self.list_scroll {
+            self.list_scroll = to;
+            cx.notify();
+        }
+    }
+
+    /// `highlightOption_`: the pointer checks the enabled option under it.
+    fn list_hover(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.arm(event.position);
+        let row = self.list_row(event.position, window.scale_factor());
+        if let Some(index) = row
+            && self.highlighted != Some(index)
+            && self.list.as_ref().is_some_and(|list| {
+                matches!(list.items[index].kind, list::ItemKind::Option { .. })
+                    && list.items[index].enabled
+            })
+        {
+            self.highlighted = Some(index);
+            cx.notify();
+        }
+    }
+
+    /// `handleMouseUp_`: a release on an option chooses the checked one.
+    fn list_release(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let row = self.list_row(event.position, window.scale_factor());
+        let on_option = row.is_some_and(|index| {
+            self.list
+                .as_ref()
+                .is_some_and(|list| matches!(list.items[index].kind, list::ItemKind::Option { .. }))
+        });
+        if self.armed
+            && on_option
+            && let Some(index) = self.highlighted
+        {
+            self.activate(index, window, cx);
+        }
+    }
+
+    fn list_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let delta = platform::wheel_delta(event).y * window.scale_factor();
+        self.set_list_scroll(self.list_scroll - delta.round() as i32, cx);
+        cx.stop_propagation();
+    }
+
+    fn render_list(
+        &mut self,
+        layout: Rc<ListLayout>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui_kit::AnyElement {
+        let scale = window.scale_factor();
+        let grabbed = self.screen.is_some() && self.prefix.is_empty();
+        let view = cx.entity();
+        let (scroll, highlighted) = (self.list_scroll, self.highlighted);
+        let painted = layout.clone();
+        let painter = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                list::paint_window(&painted, scroll, highlighted, bounds, window, cx);
+                if grabbed {
+                    Self::route_pointer(&view, window);
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let device = f64::from(scale);
+        let extent = Extent {
+            content: [
+                f64::from(layout.width) / 64.0 / device,
+                f64::from(layout.content) / 64.0 / device,
+            ],
+            offset: [0.0, f64::from(scroll) / device],
+            axes: [false, true],
+            dark: false,
+        };
+        let target = cx.entity().downgrade();
+        let bars = scrollbars(&self.bars, extent, move |request, window, cx| {
+            let scale = f64::from(window.scale_factor());
+            let _ = target.update(cx, |view, cx| match request {
+                Request::To([_, y]) => view.set_list_scroll((y * scale).round() as i32, cx),
+                Request::By([_, y]) => {
+                    let to = f64::from(view.list_scroll) + y * scale;
+                    view.set_list_scroll(to.round() as i32, cx);
+                }
+                Request::Press => {}
+            });
+        });
+        let inset = px(1.0 / scale);
+        let scroller = div()
+            .absolute()
+            .left(inset)
+            .top(inset)
+            .right(inset)
+            .bottom(inset)
+            .child(bars);
+        div()
+            .id("menu")
+            .track_focus(&self.focus)
+            .key_context(CONTEXT)
+            .on_key_down(cx.listener(Self::key_down))
+            .size_full()
+            .relative()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| view.armed = true),
+            )
+            .on_mouse_move(cx.listener(Self::list_hover))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::list_release))
+            .on_scroll(cx.listener(Self::list_wheel))
+            .child(painter)
+            .child(scroller)
+            .into_any_element()
+    }
+}
+
 impl Focusable for MenuView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -939,6 +1097,9 @@ impl Focusable for MenuView {
 
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if let Some(layout) = self.list_layout.clone() {
+            return self.render_list(layout, window, cx);
+        }
         let appearance = Appearance::of(window, cx);
         let theme = appearance.theme();
         let own_window = self.host != Host::InWindow;
@@ -1014,6 +1175,7 @@ impl Render for MenuView {
         root.child(pointer.absolute().size_full())
             .child(body)
             .children(submenu)
+            .into_any_element()
     }
 }
 

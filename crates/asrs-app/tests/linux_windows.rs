@@ -7,7 +7,8 @@
 //!
 //! Needs a display with a window manager and the oracle's Electron (`ASRS_ELECTRON` or
 //! `cargo xtask oracle setup`); skipped under `ASRS_CI=1`, off Linux, and on Wayland. It moves the
-//! pointer.
+//! pointer. `ASRS_LINUX_WINDOWS_ONLY=list-look` runs the select lists' pixel checks alone, and
+//! `ASRS_LIST_DUMP=<dir>` writes both sides' lists there.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write as _};
@@ -32,6 +33,9 @@ use asrs_ui::platform::{
     self, MenuPath, PopupEntry, PopupMenu, SelectMenu, SelectMenuItem, SelectMenuItemKind,
 };
 
+#[path = "support/list_look.rs"]
+mod list_look;
+
 const ELECTRON_MAIN: &str = r#"
 const { app, BrowserWindow, Menu, screen } = require("electron");
 const readline = require("readline");
@@ -42,6 +46,7 @@ app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: "App", submenu: [{ label: "Item" }] }]));
   const parent = new BrowserWindow({ x: 60, y: 420, width: 1100, height: 650 });
   let win = null;
+  let list = null;
   out("ready " + process.versions.electron);
   readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     const request = JSON.parse(line);
@@ -85,6 +90,27 @@ app.whenReady().then(() => {
       const { x, y } = win.getBounds();
       out("centred [" + x.toFixed(1) + ", " + y.toFixed(1) + "]");
       win.destroy();
+    } else if (request.op === "listSelect") {
+      list = new BrowserWindow({ x: request.x, y: request.y, width: 700, height: 300, show: false });
+      list.setMenu(null);
+      await list.loadURL("data:text/html," + encodeURIComponent(request.html));
+      list.show();
+      await wait(900);
+      const rect = await list.webContents.executeJavaScript(
+        "(() => { const s = document.querySelector('select'); s.focus(); const r = s.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })()"
+      );
+      const content = list.getContentBounds();
+      out("listSelect " + JSON.stringify([content.x + rect[0], content.y + rect[1], rect[2], rect[3]]));
+    } else if (request.op === "listKey") {
+      for (const type of ["keyDown", "keyUp"]) {
+        list.webContents.sendInputEvent({ type, keyCode: request.key, modifiers: request.modifiers });
+      }
+      await wait(900);
+      out("listKey");
+    } else if (request.op === "closeSelect") {
+      list.destroy();
+      await wait(300);
+      out("closeSelect");
     } else if (request.op === "close") {
       win.destroy();
       await wait(300);
@@ -95,6 +121,14 @@ app.whenReady().then(() => {
   });
 });
 "#;
+
+/// The display's scale: `GPUI_X11_SCALE_FACTOR`, which Electron is given too.
+fn scale() -> f64 {
+    std::env::var("GPUI_X11_SCALE_FACTOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0)
+}
 
 fn electron_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("ASRS_ELECTRON") {
@@ -117,7 +151,8 @@ impl Electron {
         std::fs::create_dir_all(&dir).expect("temp dir");
         std::fs::write(dir.join("main.js"), ELECTRON_MAIN).expect("main.js");
         let mut child = Command::new(electron_binary())
-            .args(["--ozone-platform=x11", "--force-device-scale-factor=1"])
+            .arg("--ozone-platform=x11")
+            .arg(format!("--force-device-scale-factor={}", scale()))
             .arg(format!("--user-data-dir={}", dir.join("data").display()))
             .arg(dir.join("main.js"))
             .env_remove("ELECTRON_RUN_AS_NODE")
@@ -700,6 +735,7 @@ async fn lists(cx: &mut AsyncApp, report: &mut Report, hub: WindowId) {
         let menu = SelectMenu {
             items: items.collect(),
             font_size: 13.0,
+            font: asrs_ui::input::style::CONTROL_FONT,
             selected: Some(50),
             right_aligned: false,
         };
@@ -713,13 +749,12 @@ async fn lists(cx: &mut AsyncApp, report: &mut Report, hub: WindowId) {
         .expect("window");
     };
     let row = f64::from(asrs_ui::menu::ROW_HEIGHT);
-    let padding = 2.0 * f64::from(asrs_ui::menu::PADDING);
     let at = [100.0, 120.0, 200.0, 22.0];
 
     open(cx, at);
     sleep(cx, 900).await;
     let bounds = popup_bounds(cx, handle).expect("a list");
-    let want = (x + 100.0, y + 142.0, 200.0, ROWS * row + padding);
+    let want = (x + 100.0, y + 142.0, 200.0, ROWS * 24.0 + 2.0);
     report.check(
         "the list shows 20 rows",
         bounds == want,
@@ -879,6 +914,27 @@ async fn lists(cx: &mut AsyncApp, report: &mut Report, hub: WindowId) {
     sleep(cx, 900).await;
 }
 
+/// Each case of [`list_look`] in upstream's Electron and in the port.
+async fn list_look(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
+    probe::post_mouse(MouseAction::Drag, 2800.0, 1700.0);
+    for case in list_look::cases() {
+        let anchor = electron.numbers(cx, &case.request(), "listSelect ").await;
+        let (x, bottom) = (anchor[0], anchor[1] + anchor[3]);
+        let closed = list_look::below(x, bottom, scale());
+        electron.request(cx, list_look::OPEN, "listKey").await;
+        let open = list_look::below(x, bottom, scale());
+        electron.request(cx, list_look::DOWN, "listKey").await;
+        let down = list_look::below(x, bottom, scale());
+        electron.request(cx, list_look::ESCAPE, "listKey").await;
+        electron.request(cx, list_look::CLOSE, "closeSelect").await;
+        let theirs = list_look::Shots { closed, open, down };
+        let ours = list_look::ours(cx, &case, anchor[3], scale(), [DOWN, ESCAPE]).await;
+        for (name, ok, detail) in list_look::compare(&case, &theirs, &ours, scale()) {
+            report.check(&name, ok, detail);
+        }
+    }
+}
+
 fn set_screens(port: &std::ffi::OsStr, screens: &[String]) -> bool {
     Command::new(vectors::workspace_root().join("xtask/hosts/linux/screens.py"))
         .arg(port)
@@ -902,6 +958,7 @@ fn main() {
     asrs_ui::gpui::application().run(|cx: &mut App| {
         asrs_ui::init(cx);
         windows::init(cx);
+        asrs_ui::scroll::use_system_style(cx);
         cx.spawn(async move |cx| {
             let electron = Electron::start();
             let version = electron.reply(cx, "ready ").await;
@@ -912,12 +969,15 @@ fn main() {
                 .expect("hub")
                 .0;
             sleep(cx, 1000).await;
-            menus(cx, &mut report, hub).await;
-            lists(cx, &mut report, hub).await;
-            accelerators(cx, &mut report, hub).await;
-            wheel(cx, &electron, &mut report).await;
-            aspects(cx, &electron, &mut report).await;
-            sizes(cx, &electron, &mut report, hub).await;
+            list_look(cx, &electron, &mut report).await;
+            if std::env::var("ASRS_LINUX_WINDOWS_ONLY").as_deref() != Ok("list-look") {
+                menus(cx, &mut report, hub).await;
+                lists(cx, &mut report, hub).await;
+                accelerators(cx, &mut report, hub).await;
+                wheel(cx, &electron, &mut report).await;
+                aspects(cx, &electron, &mut report).await;
+                sizes(cx, &electron, &mut report, hub).await;
+            }
             drop(electron);
             println!(
                 "linux windows: {} passed, {} failed {:?}",

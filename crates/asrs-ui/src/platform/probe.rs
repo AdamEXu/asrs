@@ -498,10 +498,15 @@ pub fn change_scale(number: u32, scale: u32) {
     imp::probe::change_scale(number, scale);
 }
 
-/// The screen's pixels, in device px.
-#[cfg(windows)]
+/// The screen's pixels, in device px, where the platform lets them be read.
 pub fn screen_image(x: i32, y: i32, width: i32, height: i32) -> Option<WindowImage> {
-    imp::probe::screen_image(x, y, width, height)
+    #[cfg(any(windows, target_os = "linux"))]
+    return imp::probe::screen_image(x, y, width, height);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (x, y, width, height);
+        None
+    }
 }
 
 /// A visible top-level window: its handle, its and its client area's rects as [`rects`] gives
