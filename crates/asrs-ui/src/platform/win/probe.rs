@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
     POINTER_FEEDBACK_NONE, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
@@ -302,31 +303,59 @@ impl SyntheticPointer {
     }
 
     pub fn inject(&self, contacts: &[Contact]) -> bool {
-        inject(self.device, self.kind, contacts)
+        inject(self.device, self.kind, contacts, 0)
     }
 
     /// Injects each frame and waits its milliseconds after it, on another thread, so that the
-    /// frames keep their pace however long this one takes to draw. The device must outlive the
-    /// returned thread.
+    /// frames keep their pace however long this one takes to draw. Each frame carries the time it
+    /// was due, as a digitizer stamps its samples: a VM whose host throttles its CPUs wakes this
+    /// thread late, and the stamps keep the stroke's pace for the app that reads them. The device
+    /// must outlive the returned thread.
     pub fn play(&self, frames: Vec<(Vec<Contact>, u64)>) -> std::thread::JoinHandle<()> {
         let (device, kind) = (self.device.0 as usize, self.kind);
         std::thread::spawn(move || {
             let device = HSYNTHETICPOINTERDEVICE(device as *mut _);
+            let (start, frequency) = (performance_count(), performance_frequency());
+            let stamp = |ms: u64| start + ms * frequency / 1000;
+            let mut due = 0;
             for (contacts, wait) in frames {
-                inject(device, kind, &contacts);
-                std::thread::sleep(std::time::Duration::from_millis(wait));
+                inject(device, kind, &contacts, stamp(due));
+                due += wait;
+                let ahead = stamp(due).saturating_sub(performance_count());
+                std::thread::sleep(std::time::Duration::from_secs_f64(
+                    ahead as f64 / frequency as f64,
+                ));
             }
         })
     }
 }
 
-fn inject(device: HSYNTHETICPOINTERDEVICE, kind: PointerKind, contacts: &[Contact]) -> bool {
-    let frame: Vec<POINTER_TYPE_INFO> = contacts.iter().map(|c| info(kind, c)).collect();
+fn performance_count() -> u64 {
+    let mut count = 0;
+    // SAFETY: `count` outlives the call.
+    unsafe { QueryPerformanceCounter(&mut count) }.ok();
+    count.max(0) as u64
+}
+
+fn performance_frequency() -> u64 {
+    let mut frequency = 0;
+    // SAFETY: `frequency` outlives the call.
+    unsafe { QueryPerformanceFrequency(&mut frequency) }.ok();
+    frequency.max(1) as u64
+}
+
+fn inject(
+    device: HSYNTHETICPOINTERDEVICE,
+    kind: PointerKind,
+    contacts: &[Contact],
+    stamp: u64,
+) -> bool {
+    let frame: Vec<POINTER_TYPE_INFO> = contacts.iter().map(|c| info(kind, c, stamp)).collect();
     // SAFETY: the caller keeps the device alive, and `frame` outlives the call.
     unsafe { InjectSyntheticPointerInput(device, &frame) }.is_ok()
 }
 
-fn info(kind: PointerKind, contact: &Contact) -> POINTER_TYPE_INFO {
+fn info(kind: PointerKind, contact: &Contact, stamp: u64) -> POINTER_TYPE_INFO {
     let (x, y) = (contact.x.round() as i32, contact.y.round() as i32);
     let flags = match contact.phase {
         ContactPhase::Down => {
@@ -354,6 +383,7 @@ fn info(kind: PointerKind, contact: &Contact) -> POINTER_TYPE_INFO {
         pointerId: contact.id,
         pointerFlags: POINTER_FLAGS(flags),
         ptPixelLocation: POINT { x, y },
+        PerformanceCount: stamp,
         ..Default::default()
     };
     match kind {

@@ -539,12 +539,12 @@ diff --git a/src/platform.rs b/src/platform.rs
      },
      core::*,
  };
-@@ -519,6 +529,53 @@
+@@ -519,6 +529,57 @@
      OsString::from_wide(&encoded)
  }
  
-+/// The feel of Chromium's touch gestures on Windows: `GestureConfigurationAura`'s slop and long
-+/// press, and the fling curve of its touchscreen.
++/// The feel of Chromium's touch gestures on Windows: `GestureConfigurationAura`'s slop, long
++/// press, velocity tracker and fling thresholds, and the fling curve of its touchscreen.
 +struct WindowsGestures;
 +
 +impl PlatformGestures for WindowsGestures {
@@ -554,6 +554,10 @@ diff --git a/src/platform.rs b/src/platform.rs
 +            long_press_duration: Duration::from_millis(500),
 +            scroll_physics: ScrollPhysics::PhysicsBased {
 +                pixels_per_inch: touch_pixels_per_inch(),
++            },
++            fling_velocity: FlingVelocity::Chromium {
++                min: 30.,
++                max: 17000.,
 +            },
 +            pan_from_slop: true,
 +            touch_drags_pan: true,
@@ -593,7 +597,7 @@ diff --git a/src/platform.rs b/src/platform.rs
  impl Platform for WindowsPlatform {
      fn platform_info(&self) -> gpui::PlatformInfo {
          gpui::PlatformInfo {
-@@ -539,6 +596,10 @@
+@@ -539,6 +600,10 @@
          self.text_system.clone()
      }
  
