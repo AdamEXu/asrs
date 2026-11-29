@@ -142,7 +142,7 @@ app.whenReady().then(() => {
       for (const type of ["keyDown", "keyUp"]) {
         list.webContents.sendInputEvent({ type, keyCode: request.key, modifiers: request.modifiers });
       }
-      await wait(1500);
+      await wait(3000);
       out("listKey");
     } else if (request.op === "closeSelect") {
       list.destroy();
