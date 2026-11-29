@@ -1901,6 +1901,8 @@ fn notify_frame_changed(handle: HWND) {
 }
 
 /// How long ago the system sampled a pointer: by its performance counter, or else by its tick.
+/// Ticks are read against one origin, so that the coarse tick of the moment of reading does
+/// not shift samples against each other.
 fn pointer_age(info: &POINTER_INFO) -> Option<Duration> {
     if info.PerformanceCount != 0 {
         let (mut now, mut frequency) = (0, 0);
@@ -1912,6 +1914,15 @@ fn pointer_age(info: &POINTER_INFO) -> Option<Duration> {
         let frequency = u64::try_from(frequency).ok().filter(|f| *f > 0)?;
         return Some(Duration::from_secs_f64(ticks as f64 / frequency as f64));
     }
-    let milliseconds = unsafe { GetTickCount() }.wrapping_sub(info.dwTime);
-    Some(Duration::from_millis(u64::from(milliseconds)))
+    thread_local! {
+        static TICK_ORIGIN: (std::time::Instant, u32) =
+            (std::time::Instant::now(), unsafe { GetTickCount() });
+    }
+    let (origin, origin_tick) = TICK_ORIGIN.with(|origin| *origin);
+    let since_origin = info.dwTime.wrapping_sub(origin_tick);
+    if since_origin > u32::MAX / 2 {
+        return None;
+    }
+    let sampled = origin + Duration::from_millis(u64::from(since_origin));
+    Some(std::time::Instant::now().saturating_duration_since(sampled))
 }

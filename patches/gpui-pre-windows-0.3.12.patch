@@ -409,10 +409,13 @@ diff --git a/src/events.rs b/src/events.rs
              DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
              WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
              WM_GPUI_CURSOR_STYLE_CHANGED
-@@ -1344,6 +1352,63 @@
-         Some(0)
-     }
- 
+@@ -1341,6 +1349,63 @@
+         // between) is treated as a forced render so it both clears
+         // `skip_draws` and bypasses the view cache.
+         self.state.force_render_pending.set(true);
++        Some(0)
++    }
++
 +    /// Touches and pen contacts as raw touches, for the gesture recognizer. Answering the message
 +    /// keeps the system from promoting the pointer to a mouse. A move replays the samples the
 +    /// system coalesced into it while the window was busy, so gestures see the whole stroke.
@@ -467,18 +470,19 @@ diff --git a/src/events.rs b/src/events.rs
 +            }));
 +        }
 +        self.state.callbacks.input.set(Some(func));
-+        Some(0)
-+    }
-+
-     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
-         self.state.direct_manipulation.on_pointer_hit_test(wparam);
-         None
-@@ -1834,3 +1899,19 @@
-         .log_err();
+         Some(0)
      }
- }
+ 
+@@ -1832,5 +1897,32 @@
+                 | SWP_NOZORDER,
+         )
+         .log_err();
++    }
++}
 +
 +/// How long ago the system sampled a pointer: by its performance counter, or else by its tick.
++/// Ticks are read against one origin, so that the coarse tick of the moment of reading does
++/// not shift samples against each other.
 +fn pointer_age(info: &POINTER_INFO) -> Option<Duration> {
 +    if info.PerformanceCount != 0 {
 +        let (mut now, mut frequency) = (0, 0);
@@ -489,10 +493,19 @@ diff --git a/src/events.rs b/src/events.rs
 +            .checked_sub(info.PerformanceCount)?;
 +        let frequency = u64::try_from(frequency).ok().filter(|f| *f > 0)?;
 +        return Some(Duration::from_secs_f64(ticks as f64 / frequency as f64));
+     }
++    thread_local! {
++        static TICK_ORIGIN: (std::time::Instant, u32) =
++            (std::time::Instant::now(), unsafe { GetTickCount() });
 +    }
-+    let milliseconds = unsafe { GetTickCount() }.wrapping_sub(info.dwTime);
-+    Some(Duration::from_millis(u64::from(milliseconds)))
-+}
++    let (origin, origin_tick) = TICK_ORIGIN.with(|origin| *origin);
++    let since_origin = info.dwTime.wrapping_sub(origin_tick);
++    if since_origin > u32::MAX / 2 {
++        return None;
++    }
++    let sampled = origin + Duration::from_millis(u64::from(since_origin));
++    Some(std::time::Instant::now().saturating_duration_since(sampled))
+ }
 diff --git a/src/platform.rs b/src/platform.rs
 --- a/src/platform.rs
 +++ b/src/platform.rs
