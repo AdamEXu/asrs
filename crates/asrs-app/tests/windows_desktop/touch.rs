@@ -57,6 +57,7 @@ window.state = () => [offset("scroll"), offset("table"), String(getSelection()).
 const SCROLL: [f64; 2] = [120.0, 300.0];
 const TABLE: [f64; 2] = [410.0, 300.0];
 const TAB: [f64; 2] = [640.0, 35.0];
+const SPARE: [f64; 2] = [640.0, 300.0];
 
 type Point = [f64; 2];
 
@@ -66,6 +67,17 @@ fn plus(a: Point, b: Point) -> Point {
 
 fn contact(id: u32, [x, y]: Point, phase: ContactPhase) -> Contact {
     Contact { id, x, y, phase }
+}
+
+type Frames = Vec<(Vec<Contact>, u64)>;
+
+/// Plays `frames` on the pointer's own thread, so they keep their pace while this one draws.
+async fn play(cx: &mut AsyncApp, pointer: &SyntheticPointer, frames: Frames) {
+    let playing = pointer.play(frames);
+    while !playing.is_finished() {
+        sleep(cx, 4).await;
+    }
+    playing.join().expect("playback");
 }
 
 /// A contact pressed at `from`, moved by `by` in `steps` frames, held still `hold` ms and lifted.
@@ -87,44 +99,40 @@ async fn stroke(
         };
         plus(from, [by[0] * t, by[1] * t])
     };
-    for _ in 0..if pen { 5 } else { 0 } {
-        pointer.inject(&[contact(0, from, ContactPhase::Hover)]);
-        sleep(cx, FRAME_MS).await;
-    }
-    pointer.inject(&[contact(0, from, ContactPhase::Down)]);
-    sleep(cx, FRAME_MS).await;
-    for step in 1..=steps {
-        pointer.inject(&[contact(0, at(step), ContactPhase::Move)]);
-        sleep(cx, FRAME_MS).await;
-    }
-    for _ in 0..hold / FRAME_MS {
-        pointer.inject(&[contact(0, at(steps), ContactPhase::Move)]);
-        sleep(cx, FRAME_MS).await;
-    }
-    pointer.inject(&[contact(0, at(steps), ContactPhase::Up)]);
+    let one = |point, phase| (vec![contact(0, point, phase)], FRAME_MS);
+    let mut frames = Frames::new();
     if pen {
-        sleep(cx, FRAME_MS).await;
-        pointer.inject(&[contact(0, at(steps), ContactPhase::Hover)]);
+        frames.extend((0..5).map(|_| one(from, ContactPhase::Hover)));
     }
+    frames.push(one(from, ContactPhase::Down));
+    frames.extend((1..=steps).map(|step| one(at(step), ContactPhase::Move)));
+    frames.extend((0..hold / FRAME_MS).map(|_| one(at(steps), ContactPhase::Move)));
+    frames.push(one(at(steps), ContactPhase::Up));
+    if pen {
+        frames.push(one(at(steps), ContactPhase::Hover));
+    }
+    play(cx, pointer, frames).await;
 }
 
 /// Two fingers on either side of `center`, moved from `from` to `to` px apart in `steps` frames.
 async fn pinch(cx: &mut AsyncApp, touch: &SyntheticPointer, center: Point, from: f64, to: f64) {
     const STEPS: u32 = 30;
     let fingers = |apart: f64, phase| {
-        [
-            contact(0, plus(center, [-apart / 2.0, 0.0]), phase),
-            contact(1, plus(center, [apart / 2.0, 0.0]), phase),
-        ]
+        (
+            vec![
+                contact(0, plus(center, [-apart / 2.0, 0.0]), phase),
+                contact(1, plus(center, [apart / 2.0, 0.0]), phase),
+            ],
+            FRAME_MS,
+        )
     };
-    touch.inject(&fingers(from, ContactPhase::Down));
-    sleep(cx, FRAME_MS).await;
-    for step in 1..=STEPS {
+    let mut frames = vec![fingers(from, ContactPhase::Down)];
+    frames.extend((1..=STEPS).map(|step| {
         let apart = from + (to - from) * f64::from(step) / f64::from(STEPS);
-        touch.inject(&fingers(apart, ContactPhase::Move));
-        sleep(cx, FRAME_MS).await;
-    }
-    touch.inject(&fingers(to, ContactPhase::Up));
+        fingers(apart, ContactPhase::Move)
+    }));
+    frames.push(fingers(to, ContactPhase::Up));
+    play(cx, touch, frames).await;
 }
 
 /// What Chromium did with the same strokes.
@@ -155,6 +163,8 @@ async fn chromium(
     let at = |p: Point| plus(origin, p);
     let state = r#"{"op":"touchstate"}"#;
     let touched = PointerKind::Touch;
+    stroke(cx, touch, touched, at(SPARE), [0.0, 0.0], 0, 0).await;
+    sleep(cx, 600).await;
     stroke(cx, touch, touched, at(SCROLL), [0.0, -150.0], 30, 300).await;
     sleep(cx, 800).await;
     let dragged = electron.numbers(cx, state, "touchstate ").await;
@@ -328,6 +338,20 @@ impl OurHub {
         })
     }
 
+    fn zoom_in(&self, cx: &mut AsyncApp) -> [f64; 2] {
+        cx.update(|cx| {
+            self.hub.update(cx, |hub, cx| {
+                hub.update(cx, |model, _| {
+                    let selection = model.page_mut().selection_mut();
+                    let [start, end] = selection.get_timeline_range();
+                    let quarter = (end - start) / 4.0;
+                    selection.set_timeline_range([start + quarter, end - quarter], false);
+                    selection.get_timeline_range()
+                })
+            })
+        })
+    }
+
     fn asked_to_rename(&self) -> usize {
         let sent = self.sent.borrow();
         sent.iter()
@@ -439,21 +463,49 @@ pub async fn run(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
         format!("{scrolled}, Chromium {}; selected {selected:?}", theirs.pen),
     );
 
+    main_message(
+        cx,
+        &hub.hub,
+        MainToHub::NewTab,
+        JsValue::Number(TabType::Mechanism.number()),
+    );
+    hub.zoom_in(cx);
+    sleep(cx, 1500).await;
+    let shown = hub.selected_tab(cx);
+    let timeline = hub.rect(cx, FrameElement::Timeline);
+    let before = hub.range(cx);
+    stroke(
+        cx,
+        &touch,
+        touched,
+        center(timeline),
+        [-150.0, 0.0],
+        30,
+        300,
+    )
+    .await;
+    sleep(cx, 1000).await;
+    let after = hub.range(cx);
+    report.check(
+        "touch: a sideways drag over the timeline pans it later",
+        after[0] > before[0] && near(after[1] - after[0], before[1] - before[0], 1e-6),
+        format!("{before:?} to {after:?}, dragged at {:?}", center(timeline)),
+    );
+
     let graph = hub.tab(cx, 1);
     let asked = hub.asked_to_rename();
-    touch.inject(&[contact(0, graph, ContactPhase::Down)]);
-    for _ in 0..800 / FRAME_MS {
-        sleep(cx, FRAME_MS).await;
-        touch.inject(&[contact(0, graph, ContactPhase::Move)]);
-    }
+    let press = |phase| (vec![contact(0, graph, phase)], FRAME_MS);
+    let mut frames = vec![press(ContactPhase::Down)];
+    frames.extend((0..800 / FRAME_MS).map(|_| press(ContactPhase::Move)));
+    play(cx, &touch, frames).await;
     sleep(cx, 200).await;
     let held = hub.asked_to_rename() - asked;
-    touch.inject(&[contact(0, graph, ContactPhase::Up)]);
+    play(cx, &touch, vec![press(ContactPhase::Up)]).await;
     sleep(cx, 800).await;
     let lifted = hub.asked_to_rename() - asked;
     report.check(
         "touch: holding a tab opens its context menu as it lifts",
-        held == 0 && lifted == 1 && hub.selected_tab(cx) == Some(2),
+        held == 0 && lifted == 1 && hub.selected_tab(cx) == shown,
         format!(
             "asked to rename {held} times while held, {lifted} after; tab {:?} selected",
             hub.selected_tab(cx)
@@ -473,26 +525,6 @@ pub async fn run(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
         probe::post_mouse(MouseAction::Up, graph[0], graph[1]);
         sleep(cx, 1500).await;
     }
-
-    let timeline = hub.rect(cx, FrameElement::Timeline);
-    let before = hub.range(cx);
-    stroke(
-        cx,
-        &touch,
-        touched,
-        center(timeline),
-        [-150.0, 0.0],
-        30,
-        300,
-    )
-    .await;
-    sleep(cx, 1000).await;
-    let after = hub.range(cx);
-    report.check(
-        "touch: a sideways drag over the timeline pans it later",
-        after[0] > before[0] && near(after[1] - after[0], before[1] - before[0], 1e-6),
-        format!("{before:?} to {after:?}"),
-    );
 
     let graph = hub.rect(cx, FrameElement::RendererContent);
     let middle = center(graph);

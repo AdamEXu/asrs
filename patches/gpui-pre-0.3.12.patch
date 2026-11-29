@@ -78,6 +78,46 @@ diff --git a/src/elements/div.rs b/src/elements/div.rs
                                          }
                                          if let Some(hitbox) = hitbox {
                                              #[cfg(debug_assertions)]
+@@ -5000,6 +5006,7 @@
+                         position: touch_position,
+                         predicted_position: None,
+                         force: None,
++                        age: None,
+                     }
+                     .to_platform_input(),
+                     cx,
+@@ -5026,6 +5033,7 @@
+                         position: moved_position,
+                         predicted_position: None,
+                         force: None,
++                        age: None,
+                     }
+                     .to_platform_input(),
+                     cx,
+@@ -5047,6 +5055,7 @@
+                         position: moved_position,
+                         predicted_position: None,
+                         force: None,
++                        age: None,
+                     }
+                     .to_platform_input(),
+                     cx,
+@@ -5331,6 +5340,7 @@
+                     phase: TouchPhase::Started,
+                     position: point(px(75.), px(75.)),
+                     force: None,
++                    age: None,
+                     predicted_position: None,
+                 };
+                 window.dispatch_event(started.clone().to_platform_input(), cx);
+@@ -5390,6 +5400,7 @@
+                             position: point(px(75.), px(vertical_position)),
+                             predicted_position: None,
+                             force: None,
++                            age: None,
+                         }
+                         .to_platform_input(),
+                         cx,
 diff --git a/src/gestures.rs b/src/gestures.rs
 --- a/src/gestures.rs
 +++ b/src/gestures.rs
@@ -97,25 +137,30 @@ diff --git a/src/gestures.rs b/src/gestures.rs
  };
  
  const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
-@@ -123,6 +124,9 @@
+@@ -123,6 +124,13 @@
      /// Minimum release velocity, in pixels per second, required to start
      /// scroll momentum.
      pub min_fling_velocity: f32,
 +    /// Whether a pan leaves out the slop it crossed, as Chromium's do, rather
 +    /// than catching the content up to the finger.
 +    pub pan_from_slop: bool,
++    /// Whether a claimed touch drag still pans, taps and flings, as a
++    /// Chromium `touchstart` listener that does not cancel the touch leaves
++    /// the page scrolling under it.
++    pub touch_drags_pan: bool,
  }
  
  impl Default for GestureTuning {
-@@ -134,6 +138,7 @@
+@@ -134,6 +142,8 @@
              long_press_duration: Duration::from_millis(500),
              scroll_physics: ScrollPhysics::ios(),
              min_fling_velocity: 50.,
 +            pan_from_slop: false,
++            touch_drags_pan: false,
          }
      }
  }
-@@ -166,6 +171,16 @@
+@@ -166,6 +176,16 @@
          /// further in pixels on a denser screen.
          pixels_per_inch: f32,
      },
@@ -132,16 +177,17 @@ diff --git a/src/gestures.rs b/src/gestures.rs
  }
  
  impl ScrollPhysics {
-@@ -211,13 +226,20 @@
+@@ -210,14 +230,21 @@
+                 let deceleration = friction_spline::deceleration(speed, friction, pixels_per_inch);
                  let seconds = (deceleration / (friction_spline::deceleration_rate() - 1.)).exp();
                  Duration::from_secs_f64(seconds)
-             }
++            }
 +            Self::PhysicsBased { .. } => {
 +                if speed <= 0. {
 +                    return Duration::ZERO;
 +                }
 +                Duration::from_secs_f64(physics_based::duration(speed))
-+            }
+             }
          }
      }
  
@@ -156,7 +202,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
          let duration = self.fling_duration(speed);
          if duration.is_zero() {
              return 0.;
-@@ -241,8 +263,103 @@
+@@ -241,8 +268,103 @@
                      * (rate / (rate - 1.) * deceleration).exp();
                  let progress = elapsed.as_secs_f64() / duration.as_secs_f64();
                  total_distance as f32 * friction_spline::distance_coefficient(progress as f32)
@@ -236,16 +282,16 @@ diff --git a/src/gestures.rs b/src/gestures.rs
 +            let slope = sample_dx(t);
 +            if slope.abs() < 1e-6 {
 +                break;
-+            }
+             }
 +            t -= error / slope;
-+        }
+         }
 +        let (mut low, mut high) = (0., 1.);
 +        t = x;
 +        while low < high {
 +            let found = sample_x(t);
 +            if (found - x).abs() < EPSILON {
 +                break;
-             }
++            }
 +            if x > found {
 +                low = t;
 +            } else {
@@ -255,20 +301,23 @@ diff --git a/src/gestures.rs b/src/gestures.rs
 +            if high - low < EPSILON {
 +                break;
 +            }
-         }
++        }
 +        sample_y(t)
      }
  }
  
-@@ -531,6 +648,7 @@
+@@ -531,6 +653,10 @@
      state: TouchGestureState,
      momentum: Option<Momentum>,
      last_tap: Option<CompletedTap>,
 +    viewport: Option<Size<Pixels>>,
++    /// A claimed touch drag that runs beside the touch's own gesture, by
++    /// touch and where it started.
++    drag_beside: Option<(TouchId, Point<Pixels>)>,
  }
  
  /// A semantic event recognized from raw touches, ready to dispatch through
-@@ -609,6 +727,8 @@
+@@ -609,6 +735,8 @@
      speed: f32,
      started_at: Instant,
      duration: Duration,
@@ -277,11 +326,12 @@ diff --git a/src/gestures.rs b/src/gestures.rs
      /// Distance already emitted along `direction`, in pixels.
      emitted_distance: f32,
  }
-@@ -620,9 +740,16 @@
+@@ -620,14 +748,24 @@
              state: TouchGestureState::Idle,
              momentum: None,
              last_tap: None,
 +            viewport: None,
++            drag_beside: None,
          }
      }
  
@@ -294,7 +344,35 @@ diff --git a/src/gestures.rs b/src/gestures.rs
      pub(crate) fn handle_event(
          &mut self,
          event: &TouchEvent,
-@@ -699,13 +826,19 @@
+     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
+-        self.handle_event_at(event, Instant::now())
++        let now = Instant::now();
++        let sampled = event.age.and_then(|age| now.checked_sub(age));
++        self.handle_event_at(event, sampled.unwrap_or(now))
+     }
+ 
+     fn handle_event_at(
+@@ -636,6 +774,19 @@
+         now: Instant,
+     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
+         let mut recognized = SmallVec::new();
++        if let Some((id, start_position)) = self.drag_beside
++            && id == event.id
++            && event.phase != TouchPhase::Started
++        {
++            if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
++                self.drag_beside = None;
++            }
++            recognized.push(RecognizedTouchGesture::TouchDrag(TouchDragEvent {
++                phase: event.phase,
++                start_position,
++                position: event.position,
++            }));
++        }
+         match event.phase {
+             TouchPhase::Started => {
+                 let caught_fling = if let Some(momentum) = self.momentum.take() {
+@@ -699,13 +850,19 @@
                          // of losing the slop distance.
                          let mut target = event.predicted_position.unwrap_or(event.position);
                          let axis = dominant_axis(accumulated);
@@ -316,7 +394,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                              lock_delta_to_axis(&mut delta, axis);
                          }
                          touch.emitted_position = target;
-@@ -858,9 +991,15 @@
+@@ -858,9 +1015,15 @@
                          let direction = point(velocity.x / speed, velocity.y / speed);
                          let speed = speed.min(MAX_FLING_VELOCITY);
                          let duration = self.tuning.scroll_physics.fling_duration(speed);
@@ -334,7 +412,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                              // Prediction may have left the content ahead of
                              // the raw release position. Emitting that
                              // correction here would visibly snap the content
-@@ -883,6 +1022,7 @@
+@@ -883,6 +1046,7 @@
                                  speed,
                                  started_at: now,
                                  duration,
@@ -342,7 +420,25 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                                  emitted_distance,
                              });
                          }
-@@ -1037,10 +1177,10 @@
+@@ -1012,6 +1176,17 @@
+         if !claimed {
+             return;
+         }
++        if self.tuning.touch_drags_pan {
++            if let TouchGestureState::Pending {
++                touch,
++                touch_drag_offered: true,
++                ..
++            } = &self.state
++            {
++                self.drag_beside = Some((touch.id, touch.start_position));
++            }
++            return;
++        }
+         let state = mem::replace(&mut self.state, TouchGestureState::Idle);
+         self.state = match state {
+             TouchGestureState::Pending {
+@@ -1037,10 +1212,10 @@
      fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
          let momentum = self.momentum.as_mut()?;
          let elapsed = now.duration_since(momentum.started_at);
@@ -357,7 +453,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
          // Prediction overshoot can start momentum ahead of its curve. Hold
          // that position until the curve catches up instead of stepping back.
          let step = (distance - momentum.emitted_distance).max(0.);
-@@ -1987,21 +2127,25 @@
+@@ -1987,21 +2162,25 @@
  
      #[test]
      fn fling_curves_are_sane_for_both_physics() {
@@ -388,6 +484,28 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                  "faster flings must travel further: {physics:?}"
              );
          }
+@@ -2326,6 +2505,7 @@
+             position: point(px(x), px(y)),
+             predicted_position: None,
+             force: None,
++            age: None,
+         }
+     }
+ }
+diff --git a/src/interactive.rs b/src/interactive.rs
+--- a/src/interactive.rs
++++ b/src/interactive.rs
+@@ -134,6 +134,10 @@
+     pub predicted_position: Option<Point<Pixels>>,
+     /// Normalized touch force in `0.0..=1.0`, if the hardware reports it.
+     pub force: Option<f32>,
++    /// How long before its dispatch the platform sampled the touch, if it
++    /// says. Gestures time the touch by it, so input that waited behind a slow
++    /// frame keeps the pace the finger moved at.
++    pub age: Option<std::time::Duration>,
+ }
+ 
+ impl Sealed for TouchEvent {}
 diff --git a/src/scene.rs b/src/scene.rs
 --- a/src/scene.rs
 +++ b/src/scene.rs
@@ -654,7 +772,7 @@ diff --git a/src/window.rs b/src/window.rs
          self.focus = None;
  
          #[cfg(any(test, feature = "test-support"))]
-@@ -1214,6 +1218,63 @@
+@@ -1214,8 +1218,65 @@
      Mouse,
      Keyboard,
      Touch,
@@ -675,8 +793,8 @@ diff --git a/src/window.rs b/src/window.rs
 +    Script,
 +    Press,
 +    Tab,
-+}
-+
+ }
+ 
 +impl FocusVisibility {
 +    fn begin(&mut self, event: &PlatformInput, held: Modifiers, capslock: Capslock) {
 +        let keyboard = match event {
@@ -715,9 +833,11 @@ diff --git a/src/window.rs b/src/window.rs
 +    fn visible(&self) -> bool {
 +        self.had_keyboard_event || !self.last_focus_from_mouse
 +    }
- }
- 
++}
++
  /// Holds the state for a specific window.
+ pub struct Window {
+     pub(crate) handle: AnyWindowHandle,
 @@ -1283,6 +1344,7 @@
      #[cfg(feature = "profiler")]
      pub(crate) window_profiler: profiler::WindowProfiler,
@@ -883,3 +1003,11 @@ diff --git a/src/window.rs b/src/window.rs
                  self.dispatch_mouse_event(&down, cx);
                  cx.propagate_event = true;
                  self.dispatch_mouse_event(&up, cx);
+@@ -10322,6 +10440,7 @@
+                         position: point(px(x), px(0.)),
+                         predicted_position: None,
+                         force: None,
++                        age: None,
+                     }
+                     .to_platform_input(),
+                     cx,

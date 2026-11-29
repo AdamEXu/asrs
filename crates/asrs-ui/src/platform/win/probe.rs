@@ -297,70 +297,88 @@ impl SyntheticPointer {
     }
 
     pub fn inject(&self, contacts: &[Contact]) -> bool {
-        let frame: Vec<POINTER_TYPE_INFO> = contacts.iter().map(|c| self.info(c)).collect();
-        // SAFETY: the device is alive and `frame` outlives the call.
-        unsafe { InjectSyntheticPointerInput(self.device, &frame) }.is_ok()
+        inject(self.device, self.kind, contacts)
     }
 
-    fn info(&self, contact: &Contact) -> POINTER_TYPE_INFO {
-        let (x, y) = (contact.x.round() as i32, contact.y.round() as i32);
-        let flags = match contact.phase {
-            ContactPhase::Down => {
-                POINTER_FLAG_INRANGE.0 | POINTER_FLAG_INCONTACT.0 | POINTER_FLAG_DOWN.0
+    /// Injects each frame and waits its milliseconds after it, on another thread, so that the
+    /// frames keep their pace however long this one takes to draw. The device must outlive the
+    /// returned thread.
+    pub fn play(&self, frames: Vec<(Vec<Contact>, u64)>) -> std::thread::JoinHandle<()> {
+        let (device, kind) = (self.device.0 as usize, self.kind);
+        std::thread::spawn(move || {
+            let device = HSYNTHETICPOINTERDEVICE(device as *mut _);
+            for (contacts, wait) in frames {
+                inject(device, kind, &contacts);
+                std::thread::sleep(std::time::Duration::from_millis(wait));
             }
-            ContactPhase::Move => {
-                POINTER_FLAG_INRANGE.0 | POINTER_FLAG_INCONTACT.0 | POINTER_FLAG_UPDATE.0
-            }
-            ContactPhase::Up => match self.kind {
-                PointerKind::Touch => POINTER_FLAG_UP.0,
-                PointerKind::Pen => POINTER_FLAG_INRANGE.0 | POINTER_FLAG_UP.0,
-            },
-            ContactPhase::Hover => POINTER_FLAG_INRANGE.0 | POINTER_FLAG_UPDATE.0,
-        };
-        let touching = matches!(contact.phase, ContactPhase::Down | ContactPhase::Move);
-        let flags = match (self.kind, touching) {
-            (PointerKind::Pen, true) => flags | POINTER_FLAG_FIRSTBUTTON.0,
-            _ => flags,
-        };
-        let pointer = POINTER_INFO {
-            pointerType: match self.kind {
-                PointerKind::Touch => PT_TOUCH,
-                PointerKind::Pen => PT_PEN,
-            },
-            pointerId: contact.id,
-            pointerFlags: POINTER_FLAGS(flags),
-            ptPixelLocation: POINT { x, y },
-            ..Default::default()
-        };
-        match self.kind {
-            PointerKind::Touch => POINTER_TYPE_INFO {
-                r#type: PT_TOUCH,
-                Anonymous: POINTER_TYPE_INFO_0 {
-                    touchInfo: POINTER_TOUCH_INFO {
-                        pointerInfo: pointer,
-                        touchMask: TOUCH_MASK_CONTACTAREA,
-                        rcContact: RECT {
-                            left: x - 2,
-                            top: y - 2,
-                            right: x + 2,
-                            bottom: y + 2,
-                        },
-                        ..Default::default()
-                    },
-                },
-            },
-            PointerKind::Pen => POINTER_TYPE_INFO {
-                r#type: PT_PEN,
-                Anonymous: POINTER_TYPE_INFO_0 {
-                    penInfo: POINTER_PEN_INFO {
-                        pointerInfo: pointer,
-                        penMask: PEN_MASK_PRESSURE,
-                        pressure: if touching { 512 } else { 0 },
-                        ..Default::default()
-                    },
-                },
-            },
+        })
+    }
+}
+
+fn inject(device: HSYNTHETICPOINTERDEVICE, kind: PointerKind, contacts: &[Contact]) -> bool {
+    let frame: Vec<POINTER_TYPE_INFO> = contacts.iter().map(|c| info(kind, c)).collect();
+    // SAFETY: the caller keeps the device alive, and `frame` outlives the call.
+    unsafe { InjectSyntheticPointerInput(device, &frame) }.is_ok()
+}
+
+fn info(kind: PointerKind, contact: &Contact) -> POINTER_TYPE_INFO {
+    let (x, y) = (contact.x.round() as i32, contact.y.round() as i32);
+    let flags = match contact.phase {
+        ContactPhase::Down => {
+            POINTER_FLAG_INRANGE.0 | POINTER_FLAG_INCONTACT.0 | POINTER_FLAG_DOWN.0
         }
+        ContactPhase::Move => {
+            POINTER_FLAG_INRANGE.0 | POINTER_FLAG_INCONTACT.0 | POINTER_FLAG_UPDATE.0
+        }
+        ContactPhase::Up => match kind {
+            PointerKind::Touch => POINTER_FLAG_UP.0,
+            PointerKind::Pen => POINTER_FLAG_INRANGE.0 | POINTER_FLAG_UP.0,
+        },
+        ContactPhase::Hover => POINTER_FLAG_INRANGE.0 | POINTER_FLAG_UPDATE.0,
+    };
+    let touching = matches!(contact.phase, ContactPhase::Down | ContactPhase::Move);
+    let flags = match (kind, touching) {
+        (PointerKind::Pen, true) => flags | POINTER_FLAG_FIRSTBUTTON.0,
+        _ => flags,
+    };
+    let pointer = POINTER_INFO {
+        pointerType: match kind {
+            PointerKind::Touch => PT_TOUCH,
+            PointerKind::Pen => PT_PEN,
+        },
+        pointerId: contact.id,
+        pointerFlags: POINTER_FLAGS(flags),
+        ptPixelLocation: POINT { x, y },
+        ..Default::default()
+    };
+    match kind {
+        PointerKind::Touch => POINTER_TYPE_INFO {
+            r#type: PT_TOUCH,
+            Anonymous: POINTER_TYPE_INFO_0 {
+                touchInfo: POINTER_TOUCH_INFO {
+                    pointerInfo: pointer,
+                    touchMask: TOUCH_MASK_CONTACTAREA,
+                    rcContact: RECT {
+                        left: x - 2,
+                        top: y - 2,
+                        right: x + 2,
+                        bottom: y + 2,
+                    },
+                    ..Default::default()
+                },
+            },
+        },
+        PointerKind::Pen => POINTER_TYPE_INFO {
+            r#type: PT_PEN,
+            Anonymous: POINTER_TYPE_INFO_0 {
+                penInfo: POINTER_PEN_INFO {
+                    pointerInfo: pointer,
+                    penMask: PEN_MASK_PRESSURE,
+                    pressure: if touching { 512 } else { 0 },
+                    ..Default::default()
+                },
+            },
+        },
     }
 }
 

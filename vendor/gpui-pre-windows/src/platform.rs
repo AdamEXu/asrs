@@ -542,6 +542,7 @@ impl PlatformGestures for WindowsGestures {
                 pixels_per_inch: touch_pixels_per_inch(),
             },
             pan_from_slop: true,
+            touch_drags_pan: true,
             ..GestureTuning::default()
         }
     }

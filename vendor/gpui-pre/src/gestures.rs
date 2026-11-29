@@ -127,6 +127,10 @@ pub struct GestureTuning {
     /// Whether a pan leaves out the slop it crossed, as Chromium's do, rather
     /// than catching the content up to the finger.
     pub pan_from_slop: bool,
+    /// Whether a claimed touch drag still pans, taps and flings, as a
+    /// Chromium `touchstart` listener that does not cancel the touch leaves
+    /// the page scrolling under it.
+    pub touch_drags_pan: bool,
 }
 
 impl Default for GestureTuning {
@@ -139,6 +143,7 @@ impl Default for GestureTuning {
             scroll_physics: ScrollPhysics::ios(),
             min_fling_velocity: 50.,
             pan_from_slop: false,
+            touch_drags_pan: false,
         }
     }
 }
@@ -649,6 +654,9 @@ pub(crate) struct TouchGestureRecognizer {
     momentum: Option<Momentum>,
     last_tap: Option<CompletedTap>,
     viewport: Option<Size<Pixels>>,
+    /// A claimed touch drag that runs beside the touch's own gesture, by
+    /// touch and where it started.
+    drag_beside: Option<(TouchId, Point<Pixels>)>,
 }
 
 /// A semantic event recognized from raw touches, ready to dispatch through
@@ -741,6 +749,7 @@ impl TouchGestureRecognizer {
             momentum: None,
             last_tap: None,
             viewport: None,
+            drag_beside: None,
         }
     }
 
@@ -754,7 +763,9 @@ impl TouchGestureRecognizer {
         &mut self,
         event: &TouchEvent,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
-        self.handle_event_at(event, Instant::now())
+        let now = Instant::now();
+        let sampled = event.age.and_then(|age| now.checked_sub(age));
+        self.handle_event_at(event, sampled.unwrap_or(now))
     }
 
     fn handle_event_at(
@@ -763,6 +774,19 @@ impl TouchGestureRecognizer {
         now: Instant,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
         let mut recognized = SmallVec::new();
+        if let Some((id, start_position)) = self.drag_beside
+            && id == event.id
+            && event.phase != TouchPhase::Started
+        {
+            if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                self.drag_beside = None;
+            }
+            recognized.push(RecognizedTouchGesture::TouchDrag(TouchDragEvent {
+                phase: event.phase,
+                start_position,
+                position: event.position,
+            }));
+        }
         match event.phase {
             TouchPhase::Started => {
                 let caught_fling = if let Some(momentum) = self.momentum.take() {
@@ -1150,6 +1174,17 @@ impl TouchGestureRecognizer {
 
     pub(crate) fn resolve_touch_drag(&mut self, claimed: bool) {
         if !claimed {
+            return;
+        }
+        if self.tuning.touch_drags_pan {
+            if let TouchGestureState::Pending {
+                touch,
+                touch_drag_offered: true,
+                ..
+            } = &self.state
+            {
+                self.drag_beside = Some((touch.id, touch.start_position));
+            }
             return;
         }
         let state = mem::replace(&mut self.state, TouchGestureState::Idle);
@@ -2470,6 +2505,7 @@ mod tests {
             position: point(px(x), px(y)),
             predicted_position: None,
             force: None,
+            age: None,
         }
     }
 }
