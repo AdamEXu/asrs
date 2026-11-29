@@ -192,6 +192,43 @@ fn tab_titles_are_lcd_only_where_known_to_be_on_opaque_backgrounds(scale: f32) {
     assert_eq!(four, 0, "{scale}x: four tabs draw no LCD text");
 }
 
+fn empty_table_lcd_runs(scale: f32, tables: usize) -> u64 {
+    let mut headless = HeadlessCapture::new(Arc::new(())).expect("headless app");
+    let mut page = Page::open(&mut headless, scale);
+    let id = page.window.window_id();
+    page.headless.context().update(|cx| {
+        TextSystem::set_backend(cx, Box::new(Blocks), Some(lut()));
+        TextSystem::set_grayscale(cx, id);
+    });
+    for _ in 0..3 {
+        page.main(MainToHub::CloseTab, JsValue::Bool(true));
+    }
+    for _ in 0..tables {
+        page.open_tab(TabType::Table, &JsValue::Array(Vec::new()));
+    }
+    page.frames(3);
+    let runs = page
+        .headless
+        .context()
+        .update(|cx| TextSystem::stats(cx, id).lcd);
+    page.close();
+    runs
+}
+
+fn jump_field_is_lcd_only_below_a_tab_bar_layer(scale: f32) {
+    let fits = empty_table_lcd_runs(scale, 1);
+    let overflows = empty_table_lcd_runs(scale, 8);
+    if scale < 1.5 {
+        assert_eq!(overflows, 0, "{scale}x: nine tabs draw no LCD text");
+    } else {
+        assert_eq!(fits, 0, "{scale}x: two tabs draw no LCD text");
+        assert!(
+            overflows > 0,
+            "{scale}x: the jump field below a tab bar that overflows is LCD"
+        );
+    }
+}
+
 fn main() {
     if !cfg!(any(target_os = "macos", target_os = "linux")) {
         println!("hub lcd: skipped, no headless renderer on this platform");
@@ -201,6 +238,7 @@ fn main() {
         console_header_is_lcd_only_while_the_console_scrolls(scale);
         selected_rows_are_grayscale_past_the_timestamp(scale);
         tab_titles_are_lcd_only_where_known_to_be_on_opaque_backgrounds(scale);
+        jump_field_is_lcd_only_below_a_tab_bar_layer(scale);
     }
     println!("hub_lcd: ok");
 }
