@@ -12,7 +12,7 @@ use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ClientMessageEvent, ConfigureWindowAux,
-    ConnectionExt as _, EventMask, GrabMode, GrabStatus, Gravity, KEY_PRESS_EVENT,
+    ConnectionExt as _, EventMask, GrabMode, GrabStatus, Gravity, ImageFormat, KEY_PRESS_EVENT,
     KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, MapState, PropMode,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -384,6 +384,31 @@ pub fn fake_pointer(position: Option<(f64, f64)>, button: Option<(u8, bool)>) ->
             .check()?;
     }
     Ok(())
+}
+
+/// The root window's pixels in device px, as RGBA.
+pub fn root_image(x: i16, y: i16, width: u16, height: u16) -> Result<Vec<u8>> {
+    let (connection, screen) = x11rb::connect(None)?;
+    let screen = &connection.setup().roots[screen];
+    if screen.root_depth != 24 {
+        return Err("the root window is not 24 bits deep".into());
+    }
+    let reply = connection
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            screen.root,
+            x,
+            y,
+            width,
+            height,
+            u32::MAX,
+        )?
+        .reply()?;
+    let (pixels, _) = reply.data.as_chunks::<4>();
+    Ok(pixels
+        .iter()
+        .flat_map(|[b, g, r, _]| [*r, *g, *b, 255])
+        .collect())
 }
 
 /// Presses the keys the keysyms are on in turn, then releases them.

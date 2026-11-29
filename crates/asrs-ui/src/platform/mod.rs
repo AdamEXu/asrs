@@ -427,6 +427,8 @@ pub struct SelectMenu {
     pub items: Vec<SelectMenuItem>,
     /// `int(computed font size)` of the select, in CSS px.
     pub font_size: f64,
+    /// The select's font, which a drawn list takes.
+    pub font: crate::text::FontSpec,
     pub selected: Option<usize>,
     pub right_aligned: bool,
 }

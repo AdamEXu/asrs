@@ -7,7 +7,8 @@
 //!
 //! Needs a display with a window manager and the oracle's Electron (`ASRS_ELECTRON` or
 //! `cargo xtask oracle setup`); skipped under `ASRS_CI=1`, off Linux, and on Wayland. It moves the
-//! pointer.
+//! pointer. `ASRS_LINUX_WINDOWS_ONLY=list-look` runs the select lists' pixel checks alone, and
+//! `ASRS_LIST_DUMP=<dir>` writes both sides' lists there.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write as _};
@@ -19,14 +20,17 @@ use std::time::Duration;
 
 use asrs_app::main_process;
 use asrs_app::menus::accelerator::Accelerator;
+use asrs_app::views::select::FormSelect;
 use asrs_app::windows::{self, Rect, SatellitePlacement, WindowId, WindowKind, Windows};
 use asrs_parity::json::{self, Json};
 use asrs_parity::vectors;
 use asrs_services::window_manager::{OptionValue, Platform, WindowOptions};
+use asrs_tabs::form::{OptGroup, Select as FormModel, SelectItem as FormItem, SelectOption};
 use asrs_ui::gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, Context, Entity, InteractiveElement, IntoElement,
-    Render, ScrollEvent, Styled, Window, div,
+    ParentElement, Render, ScrollEvent, Styled, Window, div, px,
 };
+use asrs_ui::input::Select;
 use asrs_ui::platform::probe::{self, MouseAction, WheelSample};
 use asrs_ui::platform::{
     self, MenuPath, PopupEntry, PopupMenu, SelectMenu, SelectMenuItem, SelectMenuItemKind,
@@ -42,6 +46,7 @@ app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: "App", submenu: [{ label: "Item" }] }]));
   const parent = new BrowserWindow({ x: 60, y: 420, width: 1100, height: 650 });
   let win = null;
+  let list = null;
   out("ready " + process.versions.electron);
   readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     const request = JSON.parse(line);
@@ -85,6 +90,27 @@ app.whenReady().then(() => {
       const { x, y } = win.getBounds();
       out("centred [" + x.toFixed(1) + ", " + y.toFixed(1) + "]");
       win.destroy();
+    } else if (request.op === "select") {
+      list = new BrowserWindow({ x: request.x, y: request.y, width: 700, height: 300, show: false });
+      list.setMenu(null);
+      await list.loadURL("data:text/html," + encodeURIComponent(request.html));
+      list.show();
+      await wait(900);
+      const rect = await list.webContents.executeJavaScript(
+        "(() => { const s = document.querySelector('select'); s.focus(); const r = s.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })()"
+      );
+      const content = list.getContentBounds();
+      out("select " + JSON.stringify([content.x + rect[0], content.y + rect[1], rect[2], rect[3]]));
+    } else if (request.op === "listKey") {
+      for (const type of ["keyDown", "keyUp"]) {
+        list.webContents.sendInputEvent({ type, keyCode: request.key, modifiers: request.modifiers });
+      }
+      await wait(900);
+      out("listKey");
+    } else if (request.op === "closeSelect") {
+      list.destroy();
+      await wait(300);
+      out("closeSelect");
     } else if (request.op === "close") {
       win.destroy();
       await wait(300);
@@ -95,6 +121,14 @@ app.whenReady().then(() => {
   });
 });
 "#;
+
+/// The display's scale: `GPUI_X11_SCALE_FACTOR`, which Electron is given too.
+fn scale() -> f64 {
+    std::env::var("GPUI_X11_SCALE_FACTOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0)
+}
 
 fn electron_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("ASRS_ELECTRON") {
@@ -117,7 +151,8 @@ impl Electron {
         std::fs::create_dir_all(&dir).expect("temp dir");
         std::fs::write(dir.join("main.js"), ELECTRON_MAIN).expect("main.js");
         let mut child = Command::new(electron_binary())
-            .args(["--ozone-platform=x11", "--force-device-scale-factor=1"])
+            .arg("--ozone-platform=x11")
+            .arg(format!("--force-device-scale-factor={}", scale()))
             .arg(format!("--user-data-dir={}", dir.join("data").display()))
             .arg(dir.join("main.js"))
             .env_remove("ELECTRON_RUN_AS_NODE")
@@ -700,6 +735,7 @@ async fn lists(cx: &mut AsyncApp, report: &mut Report, hub: WindowId) {
         let menu = SelectMenu {
             items: items.collect(),
             font_size: 13.0,
+            font: asrs_ui::input::style::CONTROL_FONT,
             selected: Some(50),
             right_aligned: false,
         };
@@ -713,13 +749,12 @@ async fn lists(cx: &mut AsyncApp, report: &mut Report, hub: WindowId) {
         .expect("window");
     };
     let row = f64::from(asrs_ui::menu::ROW_HEIGHT);
-    let padding = 2.0 * f64::from(asrs_ui::menu::PADDING);
     let at = [100.0, 120.0, 200.0, 22.0];
 
     open(cx, at);
     sleep(cx, 900).await;
     let bounds = popup_bounds(cx, handle).expect("a list");
-    let want = (x + 100.0, y + 142.0, 200.0, ROWS * row + padding);
+    let want = (x + 100.0, y + 142.0, 200.0, ROWS * 24.0 + 2.0);
     report.check(
         "the list shows 20 rows",
         bounds == want,
@@ -879,6 +914,336 @@ async fn lists(cx: &mut AsyncApp, report: &mut Report, hub: WindowId) {
     sleep(cx, 900).await;
 }
 
+#[derive(Clone, Copy)]
+enum ListItem {
+    Option(&'static str, bool),
+    Grouped(&'static str, bool),
+    Group(&'static str, bool),
+}
+
+struct ListCase {
+    name: &'static str,
+    items: Vec<ListItem>,
+    selected: i32,
+    width: f64,
+}
+
+fn list_cases() -> Vec<ListCase> {
+    const NUMBERED: [&str; 40] = [
+        "Option 0",
+        "Option 1",
+        "Option 2",
+        "Option 3",
+        "Option 4",
+        "Option 5",
+        "Option 6",
+        "Option 7",
+        "Option 8",
+        "Option 9",
+        "Option 10",
+        "Option 11",
+        "Option 12",
+        "Option 13",
+        "Option 14",
+        "Option 15",
+        "Option 16",
+        "Option 17",
+        "Option 18",
+        "Option 19",
+        "Option 20",
+        "Option 21",
+        "Option 22",
+        "Option 23",
+        "Option 24",
+        "Option 25",
+        "Option 26",
+        "Option 27",
+        "Option 28",
+        "Option 29",
+        "Option 30",
+        "Option 31",
+        "Option 32",
+        "Option 33",
+        "Option 34",
+        "Option 35",
+        "Option 36",
+        "Option 37",
+        "Option 38",
+        "Option 39",
+    ];
+    let numbered = |n: usize| {
+        NUMBERED[..n]
+            .iter()
+            .map(|l| ListItem::Option(l, false))
+            .collect()
+    };
+    vec![
+        ListCase {
+            name: "short",
+            items: numbered(8),
+            selected: 3,
+            width: 150.0,
+        },
+        ListCase {
+            name: "long",
+            items: numbered(40),
+            selected: 30,
+            width: 150.0,
+        },
+        ListCase {
+            name: "groups",
+            items: vec![
+                ListItem::Group("Group A", false),
+                ListItem::Grouped("Alpha", false),
+                ListItem::Grouped("Beta disabled", true),
+                ListItem::Option("Gamma", false),
+                ListItem::Group("Group B", true),
+                ListItem::Grouped("Delta", false),
+                ListItem::Option("Epsilon with a much longer label", false),
+            ],
+            selected: 0,
+            width: 120.0,
+        },
+    ]
+}
+
+impl ListCase {
+    fn html(&self) -> String {
+        let mut options = String::new();
+        let mut open = false;
+        for item in &self.items {
+            let disabled = |d: bool| if d { " disabled" } else { "" };
+            match *item {
+                ListItem::Group(label, d) => {
+                    if open {
+                        options += "</optgroup>";
+                    }
+                    options += &format!("<optgroup label=\"{label}\"{}>", disabled(d));
+                    open = true;
+                }
+                ListItem::Grouped(label, d) => {
+                    options += &format!("<option{}>{label}</option>", disabled(d));
+                }
+                ListItem::Option(label, d) => {
+                    if open {
+                        options += "</optgroup>";
+                        open = false;
+                    }
+                    options += &format!("<option{}>{label}</option>", disabled(d));
+                }
+            }
+        }
+        format!(
+            "<!DOCTYPE html><body style=\"margin:0\"><select style=\"position:absolute;left:{LIST_INSET}px;top:{LIST_INSET}px;width:{}px\">{options}</select><script>document.querySelector('select').selectedIndex = {};</script>",
+            self.width, self.selected
+        )
+    }
+
+    fn model(&self) -> FormSelect {
+        let items = self.items.iter().map(|item| match *item {
+            ListItem::Group(label, d) => FormItem::Group(OptGroup::new(label).disabled(d)),
+            ListItem::Grouped(label, d) | ListItem::Option(label, d) => FormItem::Option {
+                option: SelectOption::new(None, label).disabled(d),
+                grouped: matches!(item, ListItem::Grouped(..)),
+            },
+        });
+        let mut select = FormModel::with_items(items.collect());
+        select.set_selected_index(self.selected);
+        FormSelect::new(select)
+    }
+}
+
+const LIST_INSET: f64 = 40.0;
+
+struct ListHost {
+    select: Entity<Select<FormSelect>>,
+}
+
+impl Render for ListHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        div().size_full().bg(asrs_ui::gpui::rgb(0xffffff)).child(
+            div()
+                .absolute()
+                .left(px(LIST_INSET as f32))
+                .top(px(LIST_INSET as f32))
+                .child(self.select.clone()),
+        )
+    }
+}
+
+/// The screen below a select's border box at `(x, bottom)`.
+fn below(x: f64, bottom: f64) -> probe::WindowImage {
+    let (x, y) = ((x * scale()) as i32 - 50, (bottom * scale()).round() as i32);
+    let height = (1800 - y).min(1100);
+    probe::screen_image(x, y, 700, height)
+        .unwrap_or_else(|| panic!("the screen below {x}, {bottom}"))
+}
+
+/// The box of the pixels that changed, from the select's left edge.
+fn changed(before: &probe::WindowImage, after: &probe::WindowImage) -> Option<[u32; 4]> {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for y in 0..before.height {
+        for x in 0..before.width {
+            if before.pixel(x, y) != after.pixel(x, y) {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            }
+        }
+    }
+    (x1 > 0).then(|| [x0, y0, x1 - x0, y1 - y0])
+}
+
+fn crop(image: &probe::WindowImage, [x, y, w, h]: [u32; 4]) -> probe::WindowImage {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for row in y..y + h {
+        for col in x..x + w {
+            rgba.extend_from_slice(&image.pixel(col, row));
+        }
+    }
+    probe::WindowImage {
+        width: w,
+        height: h,
+        rgba,
+    }
+}
+
+/// Pixels whose channels differ by more than `level`.
+fn differing(a: &probe::WindowImage, b: &probe::WindowImage, level: u8) -> usize {
+    a.rgba
+        .chunks(4)
+        .zip(b.rgba.chunks(4))
+        .filter(|(p, q)| p.iter().zip(q.iter()).any(|(u, v)| u.abs_diff(*v) > level))
+        .count()
+}
+
+fn dump(name: &str, image: &probe::WindowImage) {
+    let Some(dir) = std::env::var_os("ASRS_LIST_DUMP") else {
+        return;
+    };
+    let rgba = asrs_parity::pixel::Rgba {
+        width: image.width,
+        height: image.height,
+        data: image.rgba.clone(),
+    };
+    let path = PathBuf::from(dir).join(format!("{name}.png"));
+    asrs_parity::pixel::write_png(&path, &rgba).expect("png");
+}
+
+/// Each select's list as `list_picker.js` draws it in upstream's Electron and as the port draws
+/// it, open and after a Down, compared by their pixels on screen.
+async fn list_look(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
+    probe::post_mouse(MouseAction::Drag, 2800.0, 1700.0);
+    let (x, y) = (200.0, 200.0);
+    for case in list_cases() {
+        let request = Json::object([
+            ("op", Json::string("select")),
+            ("x", Json::Number(x)),
+            ("y", Json::Number(y)),
+            ("html", Json::string(&case.html())),
+        ]);
+        let anchor = electron.numbers(cx, &request.to_compact(), "select ").await;
+        let (ax, bottom) = (anchor[0], anchor[1] + anchor[3]);
+        let key = |key: &str, alt: bool| {
+            let modifiers = if alt { "[\"alt\"]" } else { "[]" };
+            format!(r#"{{"op":"listKey","key":"{key}","modifiers":{modifiers}}}"#)
+        };
+        let closed = below(ax, bottom);
+        electron.request(cx, &key("Down", true), "listKey").await;
+        let theirs_open = below(ax, bottom);
+        electron.request(cx, &key("Down", false), "listKey").await;
+        let theirs_down = below(ax, bottom);
+        electron.request(cx, &key("Escape", false), "listKey").await;
+        electron
+            .request(cx, r#"{"op":"closeSelect"}"#, "closeSelect")
+            .await;
+        let Some(theirs) = changed(&closed, &theirs_open) else {
+            report.check(&format!("{} list opens in Electron", case.name), false, "");
+            continue;
+        };
+
+        let model = case.model();
+        let (width, height) = (case.width as f32, anchor[3] as f32);
+        let options = asrs_ui::gpui::WindowOptions {
+            window_bounds: Some(asrs_ui::gpui::WindowBounds::Windowed(
+                asrs_ui::gpui::Bounds::new(
+                    asrs_ui::gpui::point(px(x as f32), px(y as f32)),
+                    asrs_ui::gpui::size(px(700.0), px(300.0)),
+                ),
+            )),
+            ..Default::default()
+        };
+        let (handle, select): (AnyWindowHandle, _) = cx.update(|cx| {
+            let mut select = None;
+            let handle = cx.open_window(options, |window, cx| {
+                let entity = cx.new(|cx| {
+                    let mut s = Select::new(model, window, cx);
+                    s.set_size(width, height);
+                    s
+                });
+                select = Some(entity.clone());
+                cx.new(|_| ListHost { select: entity })
+            });
+            (handle.expect("window").into(), select.expect("select"))
+        });
+        sleep(cx, 900).await;
+        let (wx, wy, _, _) =
+            with_window(cx, handle, |w| platform::window_bounds(w)).expect("bounds");
+        let blank = ((wx + 600.0) * scale(), (wy + 250.0) * scale());
+        click(cx, blank).await;
+        let (ox, obottom) = (wx + LIST_INSET, wy + LIST_INSET + f64::from(height));
+        let focus = select.clone();
+        cx.update(|cx| {
+            handle.update(cx, |_, window, cx| {
+                focus.update(cx, |select, cx| select.focus(window, cx));
+            })
+        })
+        .expect("window");
+        sleep(cx, 2000).await;
+        let ours_closed = below(ox, obottom);
+        cx.update(|cx| {
+            handle.update(cx, |_, window, cx| {
+                select.update(cx, |select, cx| select.open_popup(window, cx));
+            })
+        })
+        .expect("window");
+        sleep(cx, 2000).await;
+        let ours_open = below(ox, obottom);
+        probe::post_keys(&[DOWN]);
+        sleep(cx, 2000).await;
+        let ours_down = below(ox, obottom);
+        probe::post_keys(&[ESCAPE]);
+        sleep(cx, 500).await;
+        cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()))
+            .expect("window");
+        sleep(cx, 400).await;
+
+        let ours = changed(&ours_closed, &ours_open);
+        report.check(
+            &format!("{} list's box", case.name),
+            ours == Some(theirs),
+            format!("{ours:?}, Electron {theirs:?}"),
+        );
+        let Some(ours) = ours else {
+            continue;
+        };
+        for (state, theirs_image, ours_image) in [
+            ("open", &theirs_open, &ours_open),
+            ("down", &theirs_down, &ours_down),
+        ] {
+            let a = crop(theirs_image, theirs);
+            let b = crop(ours_image, [ours[0], ours[1], theirs[2], theirs[3]]);
+            dump(&format!("{}-{state}-electron", case.name), &a);
+            dump(&format!("{}-{state}-asrs", case.name), &b);
+            let (any, far) = (differing(&a, &b, 0), differing(&a, &b, 32));
+            let total = (a.width * a.height) as usize;
+            report.check(
+                &format!("{} list {state}", case.name),
+                far == 0,
+                format!("{any} of {total} pixels differ, {far} by more than 32"),
+            );
+        }
+    }
+}
+
 fn set_screens(port: &std::ffi::OsStr, screens: &[String]) -> bool {
     Command::new(vectors::workspace_root().join("xtask/hosts/linux/screens.py"))
         .arg(port)
@@ -902,6 +1267,7 @@ fn main() {
     asrs_ui::gpui::application().run(|cx: &mut App| {
         asrs_ui::init(cx);
         windows::init(cx);
+        asrs_ui::scroll::use_system_style(cx);
         cx.spawn(async move |cx| {
             let electron = Electron::start();
             let version = electron.reply(cx, "ready ").await;
@@ -912,12 +1278,15 @@ fn main() {
                 .expect("hub")
                 .0;
             sleep(cx, 1000).await;
-            menus(cx, &mut report, hub).await;
-            lists(cx, &mut report, hub).await;
-            accelerators(cx, &mut report, hub).await;
-            wheel(cx, &electron, &mut report).await;
-            aspects(cx, &electron, &mut report).await;
-            sizes(cx, &electron, &mut report, hub).await;
+            list_look(cx, &electron, &mut report).await;
+            if std::env::var("ASRS_LINUX_WINDOWS_ONLY").as_deref() != Ok("list-look") {
+                menus(cx, &mut report, hub).await;
+                lists(cx, &mut report, hub).await;
+                accelerators(cx, &mut report, hub).await;
+                wheel(cx, &electron, &mut report).await;
+                aspects(cx, &electron, &mut report).await;
+                sizes(cx, &electron, &mut report, hub).await;
+            }
             drop(electron);
             println!(
                 "linux windows: {} passed, {} failed {:?}",

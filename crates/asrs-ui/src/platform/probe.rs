@@ -469,7 +469,7 @@ pub fn change_scale(number: u32, scale: u32) {
 }
 
 /// The screen's pixels, in device px.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn screen_image(x: i32, y: i32, width: i32, height: i32) -> Option<WindowImage> {
     imp::probe::screen_image(x, y, width, height)
 }

@@ -304,6 +304,7 @@ async fn select_popup(cx: &mut AsyncApp, hub: AnyWindowHandle, report: &mut Repo
             row("    Into the Deep", SelectMenuItemKind::Option),
         ],
         font_size: 13.0,
+        font: asrs_ui::input::style::CONTROL_FONT,
         selected: Some(2),
         right_aligned: false,
     };

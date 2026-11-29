@@ -181,6 +181,7 @@ fn select_menu() {
             row("    Into the Deep", SelectMenuItemKind::Option, true),
         ],
         font_size: 13.0,
+        font: asrs_ui::input::style::CONTROL_FONT,
         selected: Some(5),
         right_aligned: false,
     };

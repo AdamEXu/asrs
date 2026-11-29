@@ -1043,6 +1043,7 @@ app.whenReady().then(() => {
         SelectMenu {
             items: items.collect(),
             font_size: 13.0,
+            font: asrs_ui::input::style::CONTROL_FONT,
             selected: Some(10),
             right_aligned: false,
         }

@@ -1,7 +1,7 @@
 use gpui_kit::Window;
 
 pub use super::super::fallback::probe::*;
-use super::super::probe::{Frame, MouseAction, SizeHints, WheelSample};
+use super::super::probe::{Frame, MouseAction, SizeHints, WheelSample, WindowImage};
 use super::x11::{self, X11Window};
 
 /// The content's box: the window manager draws the frame.
@@ -66,4 +66,13 @@ pub fn post_wheel_at(x: f64, y: f64, sample: &WheelSample) -> bool {
 
 pub fn post_keys(keysyms: &[u32]) -> bool {
     x11::fake_keys(keysyms).is_ok()
+}
+
+pub fn screen_image(x: i32, y: i32, width: i32, height: i32) -> Option<WindowImage> {
+    let rgba = x11::root_image(x as i16, y as i16, width as u16, height as u16).ok()?;
+    Some(WindowImage {
+        width: width as u32,
+        height: height as u32,
+        rgba,
+    })
 }

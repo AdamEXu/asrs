@@ -200,6 +200,7 @@ pub fn popup_menu(items: &[SelectItem], selected: Option<usize>) -> (SelectMenu,
     let menu = SelectMenu {
         items: rows,
         font_size: f64::from(CONTROL_FONT.size).trunc(),
+        font: CONTROL_FONT,
         selected,
         right_aligned: false,
     };
@@ -420,7 +421,7 @@ fn draw(
 }
 
 /// Source-over of each coverage mask in `color` onto the premultiplied pixmap, inside `clip`.
-fn composite_masks(
+pub(crate) fn composite_masks(
     pixmap: &mut Pixmap,
     masks: &[text::GlyphMask],
     color: u32,
@@ -660,7 +661,9 @@ impl<M: SelectModel> Select<M> {
 
     /// The popup's rows and the list item each stands for, as it would open now.
     pub fn popup_menu(&self) -> (SelectMenu, Vec<usize>) {
-        popup_menu(&self.model.items(), self.model.selected_item())
+        let (mut menu, map) = popup_menu(&self.model.items(), self.model.selected_item());
+        menu.font = self.font;
+        (menu, map)
     }
 
     /// `ExternalPopupMenu::ShowInternal`: the select's border box, enclosed in device pixels
