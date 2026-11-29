@@ -997,10 +997,10 @@ impl<H: FrameHost> HubFrame<H> {
             )
             .child(probes)
             .child(text::scroller(overflows, cells))
-            // Over a tab bar that is a layer, `div.tab-bar-shadow-left` is one too, and Blink merges
-            // the narrow sticky column and corner just below it into that layer, not the page's.
-            .child(text::sticky_background(overflows || bar_layer, first_cells))
+            .child(text::sticky_background(overflows, first_cells))
             .child(text::sticky_background(overflows, header))
+            // Over a tab bar that is a layer, its shadows are layers too, and Blink merges the
+            // corner just below `div.tab-bar-shadow-left` into that one, not into the page's.
             .child(text::sticky_background(overflows || bar_layer, corner))
             .into_any_element()
     }
