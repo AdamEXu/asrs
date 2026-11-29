@@ -13,6 +13,7 @@ use gpui_kit::{
 
 use super::keys::{LINE, page_step};
 use crate::canvas_view::geometry::mouse_client;
+use crate::fluent_arrow::{self, Direction};
 use crate::input::skia;
 use crate::platform;
 
@@ -148,6 +149,7 @@ pub struct Bar {
     /// The thumb's length, which is 0 where it has no room.
     pub length: f64,
     pub max: f64,
+    pub offset: f64,
 }
 
 /// The bars of a box of `rect` device px, where they show.
@@ -194,6 +196,7 @@ pub fn geometry(style: Style, extent: &Extent, rect: [f64; 2], scale: f64) -> [O
             thumb: button + (offset / max * (inner - length)).floor(),
             length,
             max,
+            offset,
         })
     })
 }
@@ -489,7 +492,15 @@ impl Frame {
         }
     }
 
-    fn paint_arrow(&self, axis: usize, bar: &Bar, end: usize, pressed: bool, window: &mut Window) {
+    fn paint_arrow(
+        &self,
+        axis: usize,
+        bar: &Bar,
+        end: usize,
+        pressed: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let scale = self.scale;
         let color = if pressed {
             FLUENT_PRESSED
@@ -497,6 +508,28 @@ impl Frame {
             FLUENT_THUMB
         };
         let thickness = self.style.thickness() * scale;
+        if fluent_arrow::available() {
+            let along = [0.0, bar.track - bar.button][end];
+            let across = self.box_size()[1 - axis] - thickness;
+            let (x, y) = if axis == 1 {
+                (across, along)
+            } else {
+                (along, across)
+            };
+            let origin = [self.bounds.origin.x, self.bounds.origin.y]
+                .map(|v| (f64::from(f32::from(v)) * scale).round());
+            let (long, short) = (bar.button as i32, thickness as i32);
+            let (size, direction) = match (axis, end) {
+                (1, 0) => ([short, long], Direction::Up),
+                (1, _) => ([short, long], Direction::Down),
+                (_, 0) => ([long, short], Direction::Left),
+                _ => ([long, short], Direction::Right),
+            };
+            let corner = [origin[0] + x, origin[1] + y];
+            if fluent_arrow::paint(corner, size, direction, pressed, color, window, cx) {
+                return;
+            }
+        }
         let room = bar.button.min(thickness);
         let side = if pressed {
             7.0 * scale
@@ -587,10 +620,12 @@ impl Frame {
         };
         if self.style == Style::Fluent {
             for (end, button) in [(0, Part::Back), (1, Part::Forward)] {
-                let pressed = state
-                    .held
-                    .is_some_and(|h| h.axis == axis && h.part == button);
-                self.paint_arrow(axis, bar, end, pressed, window);
+                let disabled = [bar.offset <= 0.0, bar.offset >= bar.max][end];
+                let pressed = !disabled
+                    && state
+                        .held
+                        .is_some_and(|h| h.axis == axis && h.part == button);
+                self.paint_arrow(axis, bar, end, pressed, window, cx);
             }
         }
         if bar.length == 0.0 {

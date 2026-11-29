@@ -1,9 +1,11 @@
 //! `::-webkit-inner-spin-button`: what Blink's `SpinButtonElement` does with the pointer and how
-//! Chromium's native theme paints it. Its arrows are the scrollbar's.
+//! Chromium's native theme paints it. Its arrows are the scrollbar's, Segoe Fluent Icons glyphs
+//! where Windows has the font.
 
 use gpui_kit::{App, Bounds, Pixels, Window};
 use tiny_skia::{FillRule, Paint, PathBuilder, Transform};
 
+use crate::fluent_arrow::{self, Direction};
 use crate::input::native::PointerState;
 use crate::input::skia;
 
@@ -74,6 +76,7 @@ pub fn paint_spin_button(
 ) {
     let (w, h) = skia::device_size(bounds, window.scale_factor());
     let half = h as i32 / 2;
+    let icons = !cfg!(target_os = "macos") && fluent_arrow::available();
     let draw = || {
         let parts = [(true, 0), (false, half)].map(|(part, y)| {
             let state = if part == up {
@@ -100,7 +103,7 @@ pub fn paint_spin_button(
         }
         let mut pixmap = skia::svg(w, h, 1.0, &body)?;
         // Graphite antialiases every path; CPU Skia leaves these alone, as their paint asks.
-        if !cfg!(target_os = "macos") {
+        if !cfg!(target_os = "macos") && !icons {
             for (points, _, state) in &parts {
                 let mut path = PathBuilder::new();
                 let [a, b, c] = points.map(|p| p.map(|v| v as f32));
@@ -123,8 +126,33 @@ pub fn paint_spin_button(
         }
         Some(pixmap)
     };
-    let key = ("spin-button", w, h, up, pointer);
+    let key = ("spin-button", w, h, up, pointer, icons);
     skia::paint(key, bounds, draw, window, cx);
+    if !icons {
+        return;
+    }
+    let scale = f64::from(window.scale_factor());
+    let origin =
+        [bounds.origin.x, bounds.origin.y].map(|v| (f64::from(f32::from(v)) * scale).round());
+    for (part, y, direction) in [(true, 0, Direction::Up), (false, half, Direction::Down)] {
+        let state = if part == up {
+            pointer
+        } else {
+            PointerState::Normal
+        };
+        let pressed = state == PointerState::Pressed;
+        let corner = [origin[0], origin[1] + f64::from(y)];
+        let color = ARROW[state as usize];
+        fluent_arrow::paint(
+            corner,
+            [w as i32, half],
+            direction,
+            pressed,
+            color,
+            window,
+            cx,
+        );
+    }
 }
 
 #[cfg(test)]

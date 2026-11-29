@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use asrs_canvas::Pixmap;
 use asrs_canvas::path::Affine;
-use gpui_kit::{App, Bounds, Corners, Global, Pixels, RenderImage, Window, px, size};
+use gpui_kit::{App, Bounds, Corners, Global, Pixels, Point, RenderImage, Window, px, size};
 use image::{Frame, RgbaImage};
 
 use crate::canvas_view::presenter::into_straight_bgra;
@@ -209,6 +209,28 @@ pub fn paint_with_app(
     window: &mut Window,
     cx: &mut App,
 ) {
+    paint_bgra(
+        key,
+        bounds.origin,
+        |cx| {
+            let pixmap = draw(cx)?;
+            let (w, h) = (pixmap.width(), pixmap.height());
+            RgbaImage::from_raw(w, h, into_straight_bgra(pixmap))
+        },
+        window,
+        cx,
+    );
+}
+
+/// Paints the straight-alpha BGRA image `draw` makes, one device pixel per pixel, at `origin` (on
+/// the device grid), cached by `key` as [`paint`] caches.
+pub fn paint_bgra(
+    key: impl Hash,
+    origin: Point<Pixels>,
+    draw: impl FnOnce(&mut App) -> Option<RgbaImage>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let mut hasher = DefaultHasher::new();
     key.hash(&mut hasher);
     window.scale_factor().to_bits().hash(&mut hasher);
@@ -223,14 +245,10 @@ pub fn paint_with_app(
     let image = match cached {
         Some(image) => image,
         None => {
-            let Some(pixmap) = draw(cx) else {
+            let Some(buffer) = draw(cx) else {
                 return;
             };
             let cache = cx.default_global::<PartCache>();
-            let (w, h) = (pixmap.width(), pixmap.height());
-            let Some(buffer) = RgbaImage::from_raw(w, h, into_straight_bgra(pixmap)) else {
-                return;
-            };
             let image = Arc::new(RenderImage::new(vec![Frame::new(buffer)]));
             if cache.images.len() >= CACHE_ENTRIES {
                 let oldest = cache.images.iter().min_by_key(|(_, (_, used))| *used);
@@ -247,7 +265,7 @@ pub fn paint_with_app(
     let scale = window.scale_factor();
     let device = image.size(0);
     let rect = Bounds {
-        origin: bounds.origin,
+        origin,
         size: size(
             px(device.width.0 as f32 / scale),
             px(device.height.0 as f32 / scale),

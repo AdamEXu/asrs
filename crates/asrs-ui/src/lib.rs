@@ -28,6 +28,7 @@ pub mod caption;
 #[cfg(feature = "parity")]
 pub mod capture;
 pub mod filter;
+pub mod fluent_arrow;
 pub mod focus;
 pub mod icon;
 pub mod image_icon;
