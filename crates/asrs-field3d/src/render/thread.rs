@@ -24,6 +24,7 @@ struct State {
     pool: Vec<Vec<u8>>,
     release_at: Option<Instant>,
     close_device_at: Option<Instant>,
+    reopen: bool,
     holds_device: bool,
     holds_targets: bool,
     holds_models: bool,
@@ -147,10 +148,14 @@ impl RenderThread {
         self.shared.wake_thread.notify_one();
     }
 
+    /// Cancels the releases not done yet, and opens a device again if it was closed, so that
+    /// the next frame does not wait for one.
     pub fn cancel_release(&self) {
         let mut state = self.shared.state.lock().expect("render state");
         state.release_at = None;
         state.close_device_at = None;
+        state.reopen = true;
+        self.shared.wake_thread.notify_one();
     }
 
     /// Whether the thread has a device open.
@@ -212,6 +217,13 @@ fn run(shared: &Shared, mut slot: Option<Renderer>, waker: &dyn Fn()) {
                     state.holds_targets = true;
                     state.holds_models = true;
                     break (frame, buffer);
+                }
+                if std::mem::take(&mut state.reopen) && slot.is_none() {
+                    drop(state);
+                    slot = Renderer::new().ok();
+                    state = shared.state.lock().expect("render state");
+                    state.holds_device = slot.is_some();
+                    continue;
                 }
                 let now = Instant::now();
                 if state.close_device_at.is_some_and(|at| at <= now) {

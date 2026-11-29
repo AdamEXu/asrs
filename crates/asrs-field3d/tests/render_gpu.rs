@@ -533,6 +533,12 @@ fn a_closed_device_opens_again_with_the_same_pixels() {
     thread.cancel_release();
     std::thread::sleep(Duration::from_millis(400));
     assert!(thread.holds_device());
+    thread.close_device_after(Duration::ZERO);
+    until("closed again", &|| !thread.holds_device());
+    thread.cancel_release();
+    until("reopened without a frame", &|| thread.holds_device());
+    assert!(!thread.holds_targets());
+    assert_eq!(before, present());
     thread.close_device_after(Duration::from_millis(200));
     assert_eq!(before, present());
     std::thread::sleep(Duration::from_millis(400));

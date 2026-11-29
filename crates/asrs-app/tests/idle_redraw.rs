@@ -553,7 +553,16 @@ mod body {
         page.wait_for_holds(Some((true, false, false)), "left for a while");
         page.wait_for_holds(Some((false, false, false)), "left for long");
         page.message(MainToHub::MoveTab, JsValue::Number(1.0));
-        page.frames(2);
+        let shown = std::time::Instant::now();
+        while page.holds().is_none_or(|(device, _, _)| !device) {
+            assert!(
+                shown.elapsed() < RELEASE_GRACE,
+                "shown again: {:?}",
+                page.holds()
+            );
+            page.frames(2);
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let window = page.window;
         page.cx
             .update_window(window, |_, window, cx| {
