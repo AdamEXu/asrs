@@ -1344,8 +1344,6 @@ app.whenReady().then(() => {
         (white as f64 / all.max(1) as f64, dark)
     }
 
-    const SHIFT: u32 = 0x10;
-
     /// A hovered window's tooltip: its window, its pixels once it has settled, the window with the
     /// activation while it shows, and whether a tooltip shows after a Shift press, after the
     /// pointer then moves on in the window, and after the pointer leaves the window.

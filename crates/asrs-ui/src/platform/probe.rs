@@ -537,6 +537,12 @@ pub struct RootChild {
     pub types: Vec<String>,
 }
 
+/// Gives the X11 window with this id the keyboard focus, where no window manager does.
+#[cfg(target_os = "linux")]
+pub fn focus_window(number: u32) -> bool {
+    imp::probe::focus_window(number)
+}
+
 /// The viewable children of the X11 root window, bottom first.
 #[cfg(target_os = "linux")]
 pub fn root_children() -> Vec<RootChild> {

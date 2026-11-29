@@ -76,6 +76,10 @@ pub fn foreground_window() -> Option<u32> {
     x11::input_focus().ok()
 }
 
+pub fn focus_window(number: u32) -> bool {
+    x11::set_input_focus(number).is_ok()
+}
+
 pub fn screen_image(x: i32, y: i32, width: i32, height: i32) -> Option<WindowImage> {
     let rgba = x11::root_image(x as i16, y as i16, width as u16, height as u16).ok()?;
     Some(WindowImage {

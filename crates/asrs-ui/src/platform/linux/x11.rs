@@ -12,8 +12,8 @@ use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ClientMessageEvent, ConfigureWindowAux,
-    ConnectionExt as _, EventMask, GrabMode, GrabStatus, Gravity, ImageFormat, KEY_PRESS_EVENT,
-    KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, MapState, PropMode,
+    ConnectionExt as _, EventMask, GrabMode, GrabStatus, Gravity, ImageFormat, InputFocus,
+    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, MapState, PropMode,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::wrapper::ConnectionExt as _;
@@ -152,6 +152,35 @@ impl X11Window {
     }
 
     /// Mapped, which a minimized window is not.
+    /// `ArgbVisualAvailable`'s condition: a compositing manager owns `_NET_WM_CM_S<screen>`.
+    pub fn is_composited(&self) -> Result<bool> {
+        let screen = (self.connection.setup().roots.iter())
+            .position(|screen| screen.root == self.root)
+            .unwrap_or(0);
+        let selection = self.atom(&format!("_NET_WM_CM_S{screen}"))?;
+        Ok(self
+            .connection
+            .get_selection_owner(selection)?
+            .reply()?
+            .owner
+            != 0)
+    }
+
+    pub fn set_window_type(&self, name: &str) -> Result<()> {
+        let property = self.atom("_NET_WM_WINDOW_TYPE")?;
+        let value = self.atom(name)?;
+        self.connection
+            .change_property32(
+                PropMode::REPLACE,
+                self.window,
+                property,
+                AtomEnum::ATOM,
+                &[value],
+            )?
+            .check()?;
+        Ok(())
+    }
+
     pub fn is_mapped(&self) -> Result<bool> {
         let attributes = self
             .connection
@@ -459,6 +488,15 @@ pub fn root_children() -> Result<Vec<RootChild>> {
 pub fn input_focus() -> Result<u32> {
     let (connection, _) = x11rb::connect(None)?;
     Ok(connection.get_input_focus()?.reply()?.focus)
+}
+
+/// Gives a window the keyboard focus, as a window manager does when it activates one.
+pub fn set_input_focus(window: u32) -> Result<()> {
+    let (connection, _) = x11rb::connect(None)?;
+    connection
+        .set_input_focus(InputFocus::PARENT, window, CURRENT_TIME)?
+        .check()?;
+    Ok(())
 }
 
 /// Presses the keys the keysyms are on in turn, then releases them.

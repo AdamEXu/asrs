@@ -3,21 +3,33 @@
 use gpui_kit::popup::{PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupOptions};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Context, IntoElement, ParentElement, Pixels, Point,
-    Render, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, point, px, rgb, size,
+    Render, Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    div, point, px, rgba, size,
 };
 
 use super::aura;
 use crate::input::style::system_font;
-use crate::platform;
-use crate::text::{self, Direction, Text, TextStyle, WhiteSpace};
+use crate::platform::{self, TooltipStyle};
+use crate::text::{self, Direction, FontSpec, Text, TextStyle, WhiteSpace};
 
 use crate::theme::Appearance;
 
 const PADDING: [f32; 4] = [4.0, 8.0, 5.0, 8.0];
 const FONT_SIZE: f32 = 12.0;
 
-fn style(direction: Direction) -> TextStyle {
-    let mut style = TextStyle::new(system_font(FONT_SIZE));
+/// The default font list: GTK's on Linux.
+fn font(gtk: Option<TooltipStyle>) -> FontSpec {
+    let mut font = system_font(FONT_SIZE);
+    if let Some(gtk) = gtk {
+        font.size = gtk.font_pixels;
+        font.weight = gtk.font_weight;
+        font.italic = gtk.italic;
+    }
+    font
+}
+
+fn style(font: FontSpec, direction: Direction) -> TextStyle {
+    let mut style = TextStyle::new(font);
     style.white_space = WhiteSpace::Pre;
     style.direction = direction;
     style
@@ -61,29 +73,45 @@ fn wrap(text: &str, room: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<Stri
     lines
 }
 
-/// `kColorTooltipBackground` and `kColorTooltipForeground`.
-fn colors(appearance: Appearance) -> [u32; 2] {
-    appearance.pick([0xffffff, 0x3d3e40], [0x292a2d, 0xcfd1d4])
+/// `kColorTooltipBackground` and `kColorTooltipForeground`, `0xRRGGBBAA`: a GTK theme's on
+/// Linux.
+fn colors(gtk: Option<TooltipStyle>, appearance: Appearance) -> [u32; 2] {
+    match gtk {
+        Some(gtk) => [gtk.background, gtk.foreground],
+        None => appearance.pick([0xffffffff, 0x3d3e40ff], [0x292a2dff, 0xcfd1d4ff]),
+    }
 }
 
 struct View {
     lines: Vec<String>,
     direction: Direction,
+    gtk: Option<TooltipStyle>,
 }
 
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let [background, foreground] = colors(Appearance::of(window, cx));
-        let [top, right, bottom, left] = PADDING.map(|p| px(p - 1.0));
+        let [background, foreground] = colors(self.gtk, Appearance::of(window, cx));
+        let [top, right, bottom, left] = PADDING.map(px);
+        let style = style(font(self.gtk), self.direction);
         let lines = self.lines.iter().map(|line| {
             let line = if line.is_empty() { " " } else { line };
-            Text::new(line.to_owned(), style(self.direction)).color(foreground)
+            Text::new(line.to_owned(), style.clone())
+                .color(foreground >> 8)
+                .alpha(f32::from(foreground as u8) / 255.0)
         });
-        div()
+        // GPUI fills a bordered quad's inside over its border colour, which shows through a
+        // translucent background; Chromium paints the border over the background instead.
+        let border = div()
+            .absolute()
+            .top_0()
+            .left_0()
             .size_full()
             .border_1()
-            .border_color(rgb(foreground))
-            .bg(rgb(background))
+            .border_color(rgba(foreground));
+        div()
+            .size_full()
+            .relative()
+            .bg(rgba(background))
             .pt(top)
             .pr(right)
             .pb(bottom)
@@ -91,6 +119,7 @@ impl Render for View {
             .flex()
             .flex_col()
             .children(lines)
+            .child(border)
     }
 }
 
@@ -107,7 +136,8 @@ impl Popup {
         let (origin, display) = platform::popup_space(window, pointer, cx)?;
         let room = f32::from(aura::max_width(display));
         let (direction, text) = unwrapped(text);
-        let style = style(direction);
+        let gtk = platform::tooltip_style(window);
+        let style = style(font(gtk), direction);
         let lines = wrap(text, room, |line| {
             text::measure(cx, &style, line, scale).0 as f32
         });
@@ -154,14 +184,24 @@ impl Popup {
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
+            window_background: if gtk.is_some_and(|gtk| gtk.background & 0xff != 0xff) {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
             ..WindowOptions::default()
         };
         let (handle, _) = crate::open_window(options, cx, move |window, cx| {
             platform::ignore_input(window);
+            platform::tooltip_window_opened(window);
             if origin.is_some() {
                 platform::popup_window_opened(window, bounds, false, cx);
             }
-            cx.new(|_| View { lines, direction })
+            cx.new(|_| View {
+                lines,
+                direction,
+                gtk,
+            })
         })
         .ok()?;
         Some(Popup(handle))

@@ -947,7 +947,6 @@ async fn list_look(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) 
 }
 
 const TOOLTIP_TITLE: &str = "Close tab";
-const SHIFT: u32 = 0xffe1;
 
 struct Titled;
 
@@ -1075,6 +1074,10 @@ async fn tooltips(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
     with_window(cx, handle, |w| w.activate_window());
     sleep(cx, 800).await;
     let number = with_window(cx, handle, |w| probe::window_number(w)).expect("window id");
+    if probe::foreground_window() != Some(number) {
+        probe::focus_window(number);
+        sleep(cx, 300).await;
+    }
     let bounds = with_window(cx, handle, |w| platform::window_bounds(w)).expect("bounds");
     let client = [bounds.0, bounds.1, bounds.2, bounds.3].map(|v| v * scale);
     let before = probe::root_children();
