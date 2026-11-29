@@ -45,7 +45,7 @@ const SELECTED_ITEM_TEXT: u32 = 0xffffff;
 const INACTIVE_SELECTION: u32 = 0xc8c8c8;
 const SEPARATOR: u32 = 0x000000;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ItemKind {
     Option { grouped: bool },
     Group,
@@ -53,7 +53,7 @@ pub enum ItemKind {
 }
 
 /// One of the popup's items as the page gets it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Item {
     /// `DisplayLabel()` of an option, the label of an optgroup.
     pub label: String,
@@ -210,7 +210,7 @@ impl ListLayout {
             whole_dips(height as f32 / LU as f32),
         );
         let mut hasher = DefaultHasher::new();
-        format!("{items:?}").hash(&mut hasher);
+        items.hash(&mut hasher);
         ListLayout {
             items,
             key: hasher.finish(),
@@ -307,7 +307,7 @@ impl ListLayout {
         let clip = (1..1 + cw, 1..1 + ch);
         for (index, (item, row)) in self.items.iter().zip(&self.rows).enumerate() {
             let (top, bottom) = (snap(row.top), snap(row.top + row.height));
-            if bottom <= 1 || top >= 1 + ch {
+            if bottom <= 1 || top > ch {
                 continue;
             }
             let checked = highlighted == Some(index);
@@ -428,4 +428,98 @@ pub fn paint_window(
         window,
         cx,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::style::CONTROL_FONT;
+    use crate::platform::SelectMenuItem;
+
+    fn option(label: &str, kind: SelectMenuItemKind, enabled: bool) -> SelectMenuItem {
+        SelectMenuItem {
+            label: label.to_owned(),
+            kind,
+            enabled,
+            tool_tip: String::new(),
+        }
+    }
+
+    #[test]
+    fn options_in_a_group_lose_their_indent() {
+        let menu = SelectMenu {
+            items: vec![
+                option("Group", SelectMenuItemKind::Group, false),
+                option("    In", SelectMenuItemKind::Option, true),
+                option("Out", SelectMenuItemKind::Option, false),
+            ],
+            font_size: 13.0,
+            font: CONTROL_FONT,
+            selected: Some(1),
+            right_aligned: false,
+        };
+        let kinds: Vec<_> = items(&menu)
+            .into_iter()
+            .map(|item| (item.label, item.kind, item.enabled))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("Group".to_owned(), ItemKind::Group, false),
+                ("In".to_owned(), ItemKind::Option { grouped: true }, true),
+                ("Out".to_owned(), ItemKind::Option { grouped: false }, false),
+            ]
+        );
+    }
+
+    fn rows(n: usize) -> ListLayout {
+        let rows = (0..n as Lu)
+            .map(|i| Row {
+                top: i * 24 * LU,
+                height: 24 * LU,
+                text: (4 * LU, i * 24 * LU + 4 * LU),
+                width: 60 * LU,
+            })
+            .collect::<Vec<_>>();
+        let shown = n.min(ROWS) as i32;
+        ListLayout {
+            items: Vec::new(),
+            key: 0,
+            scale: 1.0,
+            content: n as Lu * 24 * LU,
+            width: 60 * LU,
+            window: (150, shown * 24 + 2),
+            scrolls: n > ROWS,
+            font: CONTROL_FONT,
+            rows,
+        }
+    }
+
+    #[test]
+    fn the_list_opens_with_its_selected_row_at_the_bottom() {
+        let list = rows(40);
+        assert_eq!(list.max_scroll(), 480);
+        assert_eq!(list.scroll_to_bottom(30), 31 * 24 - 480);
+        assert_eq!(list.scroll_to_bottom(3), 0);
+        assert_eq!(rows(8).scroll_to_bottom(7), 0);
+    }
+
+    #[test]
+    fn keys_scroll_a_row_just_into_view() {
+        let list = rows(40);
+        assert_eq!(list.scroll_into_view(25, 264), 264);
+        assert_eq!(list.scroll_into_view(31, 264), 32 * 24 - 480);
+        assert_eq!(list.scroll_into_view(5, 264), 120);
+        assert_eq!(list.scroll_into_view(39, 0), 480);
+    }
+
+    #[test]
+    fn rows_under_the_pointer_skip_the_border_and_scrollbar() {
+        let list = rows(40);
+        assert_eq!(list.row_at(10.0, 1.0, 0), Some(0));
+        assert_eq!(list.row_at(10.0, 25.5, 24), Some(2));
+        assert_eq!(list.row_at(0.5, 10.0, 0), None);
+        assert_eq!(list.row_at(140.0, 10.0, 0), None);
+        assert_eq!(list.row_at(10.0, 481.5, 0), None);
+    }
 }
