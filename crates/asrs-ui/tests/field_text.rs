@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use asrs_canvas::text::caret;
 use asrs_parity::json::Json;
 use asrs_parity::pixel::{self, Rgb};
 use asrs_parity::vectors::{self, Record};
@@ -15,9 +16,9 @@ use asrs_ui::selection::colors::ForcedActive;
 use asrs_ui::text::snap_remainder;
 use asrs_ui::theme::Appearance;
 use gpui_kit::{
-    App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PlatformInput, Render, Styled,
-    Window, div, point, px, rgb, size,
+    App, AppContext, Context, Entity, Focusable, Font, FontWeight, InteractiveElement, IntoElement,
+    Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PlatformInput, Render,
+    Styled, TextRun, Window, div, point, px, rgb, size,
 };
 
 /// The native frame's corners and a glyph a selection ends in differ by this much.
@@ -98,6 +99,79 @@ fn placeholder(control: &str, kind: FieldKind) -> &'static str {
     }
 }
 
+struct Blank;
+
+impl Render for Blank {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Where gpui-base's editor, which takes presses and draws the caret, lays each caret position
+/// out against where [`asrs_ui::text::Text`] draws it, in device px.
+fn editor_offsets(capture: &mut HeadlessCapture) -> (f32, Vec<String>) {
+    let values = [
+        "12.5",
+        "Logged value 12.345 m/s",
+        "/Users/frc/logs/Robot_2026-11-28_qm14.wpilog",
+    ];
+    let styles = [
+        "setting_block",
+        "field_value",
+        "native",
+        "sidebar_search",
+        "console_filter",
+    ];
+    let mut backend = asrs_canvas::text::platform_backend().expect("a text backend");
+    let (mut worst, mut failures) = (0.0f32, Vec::new());
+    for scale in [1.0, 2.0] {
+        let window = capture
+            .open_window(size(px(100.0), px(50.0)), scale, |_, cx| cx.new(|_| Blank))
+            .expect("a window");
+        capture.capture(window.into()).expect("capture");
+        let cx = capture.context();
+        cx.update_window(window.into(), |_, window, cx| {
+            for control in styles {
+                let style = style(control, Appearance::Light);
+                let family = asrs_ui::text::gpui_family(cx, &style.font);
+                let font = Font {
+                    weight: FontWeight(style.font.weight),
+                    ..gpui_kit::font(family.clone())
+                };
+                for value in values {
+                    let run = TextRun {
+                        len: value.len(),
+                        font: font.clone(),
+                        color: gpui_kit::black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let size = px(style.font.size);
+                    let line = window
+                        .text_system()
+                        .shape_line(value.into(), size, &[run], None);
+                    let carets = caret::carets(backend.as_mut(), &style.font, value, scale);
+                    let off = carets
+                        .iter()
+                        .map(|&(byte, x)| (f32::from(line.x_for_index(byte)) * scale - x).abs())
+                        .fold(0.0, f32::max);
+                    worst = worst.max(off);
+                    if off > 0.5 {
+                        failures.push(format!(
+                            "{control} {scale}x {value:?} in {family}: the editor is {off} px off"
+                        ));
+                    }
+                }
+            }
+        })
+        .expect("open");
+        let closed = window.update(capture.context(), |_, window, _| window.remove_window());
+        closed.expect("open");
+    }
+    (worst, failures)
+}
+
 fn type_key(key: &'static str, times: usize, window: &mut Window, cx: &mut App) {
     for _ in 0..times {
         window.dispatch_keystroke(Keystroke::parse(key).expect("a key"), cx);
@@ -108,15 +182,18 @@ fn main() {
     if asrs_parity::ci::skip_in_ci("field text", "a GPU") {
         return;
     }
-    if !cfg!(target_os = "macos") {
-        println!("field text: skipped, recorded on macOS only");
-        return;
-    }
     let mut capture = HeadlessCapture::new(Arc::new(())).expect("headless context");
     capture.context().update(|cx| {
         asrs_ui::init(cx);
         cx.set_global(Recorder::default());
     });
+    let (off, failures) = editor_offsets(&mut capture);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    println!("field text: the editor's carets are at most {off} px from the drawn ones");
+    if !cfg!(target_os = "macos") {
+        println!("field text: Chromium's pixels skipped, recorded on macOS only");
+        return;
+    }
     for width in [1.0, 4.0, 8.0] {
         let window = capture
             .open_window(size(px(500.0), px(100.0)), 1.0, |window, cx| {

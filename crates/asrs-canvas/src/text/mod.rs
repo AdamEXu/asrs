@@ -109,6 +109,13 @@ pub trait TextBackend {
 
     fn metrics(&mut self, font: &FontSpec) -> FontMetrics;
 
+    /// The family name of the face `font` resolves to, where the platform's own text system
+    /// would otherwise pick another face for the same CSS family.
+    fn family_name(&mut self, font: &FontSpec) -> Option<String> {
+        let _ = font;
+        None
+    }
+
     /// Blink's `Font::SpaceWidth` in device px: the space glyph's own advance, which shaping may
     /// track.
     fn space_width(&mut self, font: &FontSpec, zoom: f32) -> f32 {

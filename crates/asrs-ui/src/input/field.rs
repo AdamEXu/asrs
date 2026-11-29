@@ -854,7 +854,7 @@ impl<M: FieldModel> Render for TextField<M> {
             });
         });
         let (box_width, box_height) = (right - left, bottom - top);
-        let family = text::gpui_family(&style.font);
+        let family = text::gpui_family(cx, &style.font);
         let weight = FontWeight(style.font.weight);
         let line_height = px(box_height / EDITOR_CARET).round();
         let text_system = window.text_system();

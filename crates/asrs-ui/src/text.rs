@@ -123,6 +123,7 @@ pub struct TextSystem {
     layers: Vec<Layer>,
     clock: u64,
     budget: (usize, usize),
+    gpui_families: HashMap<FontKey, SharedString>,
 }
 
 impl Default for TextSystem {
@@ -135,6 +136,7 @@ impl Default for TextSystem {
             layers: Vec::new(),
             clock: 0,
             budget: (CACHE_BYTES, CACHE_ENTRIES),
+            gpui_families: HashMap::new(),
         }
     }
 }
@@ -153,6 +155,7 @@ impl TextSystem {
         system.backend = backend;
         system.lcd_lut = lcd_lut;
         system.windows.clear();
+        system.gpui_families.clear();
     }
 
     pub fn stats(cx: &mut App, window: WindowId) -> CacheStats {
@@ -740,13 +743,21 @@ pub fn font_metrics(cx: &mut App, style: &TextStyle, scale: f32) -> (f32, f32) {
     (ascent as f32 / 64.0, descent as f32 / 64.0)
 }
 
-/// The name GPUI's own text takes `font`'s family by, for what lays out but draws no text.
-pub fn gpui_family(font: &FontSpec) -> SharedString {
-    match font.family {
-        Family::Arial if cfg!(target_os = "linux") => "Liberation Sans".into(),
-        Family::Arial => "Arial".into(),
-        _ => ".SystemUIFont".into(),
+/// The name GPUI's own text takes `font`'s family by, for what lays out but draws no text: the
+/// face [`Text`] draws, which GPUI's `.SystemUIFont` is not on Linux and may not be on Windows.
+pub fn gpui_family(cx: &mut App, font: &FontSpec) -> SharedString {
+    let system = cx.default_global::<TextSystem>();
+    let key = font.key();
+    if let Some(family) = system.gpui_families.get(&key) {
+        return family.clone();
     }
+    let family = match system.backend.family_name(font) {
+        Some(family) => family.into(),
+        None if font.family == Family::Arial => "Arial".into(),
+        None => ".SystemUIFont".into(),
+    };
+    system.gpui_families.insert(key, family.clone());
+    family
 }
 
 /// The advance of a space in device px.
