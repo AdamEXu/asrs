@@ -1568,6 +1568,7 @@ app.whenReady().then(() => {
         asrs_ui::gpui::application().run(|cx: &mut App| {
             asrs_ui::init(cx);
             windows::init(cx);
+            asrs_ui::scroll::use_system_style(cx);
             cx.spawn(async move |cx| {
                 let electron = Electron::start();
                 let version = electron.reply(cx, "ready ").await;

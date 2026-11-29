@@ -14,7 +14,6 @@ use asrs_ui::gpui::{
 };
 use asrs_ui::input::Select;
 use asrs_ui::platform::probe::{self, MouseAction, WindowImage};
-use asrs_ui::platform::window_bounds;
 
 /// Where the select is in its page and in the port's window, in CSS px.
 const INSET: f64 = 40.0;
@@ -184,6 +183,21 @@ fn update(
         .expect("window");
 }
 
+/// Where the window's content is on screen, in CSS px.
+fn content_origin(window: &Window, scale: f64) -> Option<(f64, f64)> {
+    #[cfg(windows)]
+    {
+        let number = probe::window_number(window)?;
+        let [_, [left, top, ..]] = probe::rects(number)?;
+        Some((f64::from(left) / scale, f64::from(top) / scale))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scale;
+        asrs_ui::platform::window_bounds(window).map(|(x, y, ..)| (x, y))
+    }
+}
+
 /// The port's select of `case`, `height` CSS px tall, opened through `Select::open_popup` and
 /// driven by the platform's Down and Escape keys (`keys`).
 pub async fn ours(
@@ -216,8 +230,8 @@ pub async fn ours(
         (handle.expect("window").into(), select.expect("select"))
     });
     sleep(cx, 900).await;
-    let bounds = cx.update(|cx| handle.update(cx, |_, window, _| window_bounds(window)));
-    let (x, y, _, _) = bounds.ok().flatten().expect("bounds");
+    let origin = cx.update(|cx| handle.update(cx, |_, window, _| content_origin(window, scale)));
+    let (x, y) = origin.ok().flatten().expect("the window's place");
     for action in [MouseAction::Drag, MouseAction::Down, MouseAction::Up] {
         probe::post_mouse(action, (x + 600.0) * scale, (y + 250.0) * scale);
         sleep(cx, 250).await;
