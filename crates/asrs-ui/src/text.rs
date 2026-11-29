@@ -712,7 +712,10 @@ impl Element for AsDrawn {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        (self.placed(window, |child, w| child.request_layout(w, cx)), ())
+        (
+            self.placed(window, |child, w| child.request_layout(w, cx)),
+            (),
+        )
     }
 
     fn prepaint(

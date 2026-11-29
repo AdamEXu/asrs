@@ -17,8 +17,8 @@ use asrs_ui::text::snap_remainder;
 use asrs_ui::theme::Appearance;
 use gpui_kit::{
     App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PlatformInput, Render, Styled, Window,
-    div, point, px, rgb, size,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PlatformInput, Render, Styled,
+    Window, div, point, px, rgb, size,
 };
 
 /// The native frame's corners and a glyph a selection ends in differ by this much.
@@ -124,7 +124,8 @@ fn editor_offsets(capture: &mut HeadlessCapture) -> (f32, Vec<String>) {
                     .open_window(size(px(500.0), px(50.0)), scale, |window, cx| {
                         let field = cx.new(|cx| {
                             let model = PlainText::new(value);
-                            let mut field = TextField::new(model, FieldKind::Text, style, window, cx);
+                            let mut field =
+                                TextField::new(model, FieldKind::Text, style, window, cx);
                             field.set_size(480.0, 21.0);
                             field
                         });
@@ -159,7 +160,8 @@ fn editor_offsets(capture: &mut HeadlessCapture) -> (f32, Vec<String>) {
                         "{control} {scale}x {value:?} in {family}: the editor is {off} px off"
                     ));
                 }
-                let closed = window.update(capture.context(), |_, window, _| window.remove_window());
+                let closed =
+                    window.update(capture.context(), |_, window, _| window.remove_window());
                 closed.expect("open");
             }
         }

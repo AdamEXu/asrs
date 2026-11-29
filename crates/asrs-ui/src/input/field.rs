@@ -907,7 +907,7 @@ impl<M: FieldModel> Render for TextField<M> {
                             .child(text::as_drawn(
                                 cx,
                                 &style.font,
-                                &editor_value.to_string(),
+                                &editor_value,
                                 scale,
                                 Input::new(&self.editor),
                             )),
