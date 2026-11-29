@@ -652,8 +652,9 @@ impl Frame {
         };
         let radius = w.min(h) / 2.0;
         let color = faded(color, alpha);
-        // Ganesh covers a corner by its distance, as GPUI's quads do.
-        if alpha < 1.0 {
+        // Ganesh covers a corner by its distance, as GPUI's quads do. Windows rasterizes the Fluent
+        // thumb with CPU Skia's scan converter instead.
+        if alpha < 1.0 || (self.style == Style::Fluent && !cfg!(windows)) {
             let mut quad = fill(bounds, rgba(color));
             quad.corner_radii = Corners::all(px((radius / scale) as f32));
             window.paint_quad(quad);
