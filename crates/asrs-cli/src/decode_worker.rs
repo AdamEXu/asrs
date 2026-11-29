@@ -5,7 +5,6 @@
 
 use std::io::Write as _;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use asrs_formats::historical::{create_worker, select_worker};
 use asrs_formats::worker::{Abort, DecodeWorker, Request, Response};
@@ -138,10 +137,7 @@ pub fn run(args: &[String]) -> ExitCode {
         Box::new(V8MathRandom::from_entropy()),
         Box::new(SetClock(WORKER_FROZEN_MS)),
     );
-    let files = historical_start::read_files(&path)
-        .into_iter()
-        .map(|file| file.map(Arc::from))
-        .collect();
+    let files = historical_start::read_files(&path);
 
     let mut out = Output(std::io::stdout().lock());
     let mut initial = None;
