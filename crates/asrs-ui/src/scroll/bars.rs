@@ -195,7 +195,9 @@ pub fn geometry(style: Style, extent: &Extent, rect: [f64; 2], scale: f64) -> [O
         let offset = (extent.offset[a] * scale).clamp(0.0, max);
         let travel = match style {
             // cc's `ComputeThumbQuadRect`, which places a composited thumb in floats.
-            Style::Fluent => f64::from((offset as f32 / max as f32 * (inner - length) as f32).trunc()),
+            Style::Fluent => {
+                f64::from((offset as f32 / max as f32 * (inner - length) as f32).trunc())
+            }
             _ => (offset / max * (inner - length)).floor(),
         };
         Some(Bar {
