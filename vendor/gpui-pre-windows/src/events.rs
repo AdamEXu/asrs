@@ -1,5 +1,5 @@
 // Modified by asrs: see patches/gpui-pre-windows-0.3.12.patch in the asrs repository.
-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering, time::Duration};
+use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
 
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -7,11 +7,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{
-            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
-            SystemInformation::GetTickCount,
-            SystemServices::*,
-        },
+        System::SystemServices::*,
         UI::{
             Controls::*,
             HiDpi::*,
@@ -1353,8 +1349,9 @@ impl WindowsWindowInner {
     }
 
     /// Touches and pen contacts as raw touches, for the gesture recognizer. Answering the message
-    /// keeps the system from promoting the pointer to a mouse. A move replays the samples the
-    /// system coalesced into it while the window was busy, so gestures see the whole stroke.
+    /// keeps the system from promoting the pointer to a mouse. As in Chromium's
+    /// `HWNDMessageHandler`, each message is one touch at the pointer's raw location, timed by
+    /// its arrival: samples the system coalesced while the window was busy are not replayed.
     fn handle_pointer_msg(&self, handle: HWND, msg: u32, wparam: WPARAM) -> Option<isize> {
         let pointer_id = wparam.loword() as u32;
         let mut pointer_type = POINTER_INPUT_TYPE::default();
@@ -1377,34 +1374,19 @@ impl WindowsWindowInner {
             _ if flag(POINTER_FLAG_INCONTACT) => TouchPhase::Moved,
             _ => return None,
         };
-        let mut samples = vec![info];
-        if phase == TouchPhase::Moved && info.historyCount > 1 {
-            let mut count = info.historyCount;
-            let mut history = vec![POINTER_INFO::default(); count as usize];
-            if unsafe { GetPointerInfoHistory(pointer_id, &mut count, Some(history.as_mut_ptr())) }
-                .is_ok()
-            {
-                history.truncate(count as usize);
-                history.reverse();
-                samples = history;
-            }
+        let mut point = info.ptPixelLocationRaw;
+        if known {
+            let _ = unsafe { ScreenToClient(handle, &mut point) };
         }
         let scale_factor = self.state.scale_factor.get();
         let mut func = self.state.callbacks.input.take()?;
-        for sample in samples {
-            let mut point = sample.ptPixelLocation;
-            if known {
-                let _ = unsafe { ScreenToClient(handle, &mut point) };
-            }
-            func(PlatformInput::Touch(TouchEvent {
-                id: TouchId(u64::from(pointer_id)),
-                phase,
-                position: logical_point(point.x as f32, point.y as f32, scale_factor),
-                predicted_position: None,
-                force: None,
-                age: known.then(|| pointer_age(&sample)).flatten(),
-            }));
-        }
+        func(PlatformInput::Touch(TouchEvent {
+            id: TouchId(u64::from(pointer_id)),
+            phase,
+            position: logical_point(point.x as f32, point.y as f32, scale_factor),
+            predicted_position: None,
+            force: None,
+        }));
         self.state.callbacks.input.set(Some(func));
         Some(0)
     }
@@ -1898,31 +1880,4 @@ fn notify_frame_changed(handle: HWND) {
         )
         .log_err();
     }
-}
-
-/// How long ago the system sampled a pointer: by its performance counter, or else by its tick.
-/// Ticks are read against one origin, so that the coarse tick of the moment of reading does
-/// not shift samples against each other.
-fn pointer_age(info: &POINTER_INFO) -> Option<Duration> {
-    if info.PerformanceCount != 0 {
-        let (mut now, mut frequency) = (0, 0);
-        unsafe { QueryPerformanceCounter(&mut now) }.ok()?;
-        unsafe { QueryPerformanceFrequency(&mut frequency) }.ok()?;
-        let ticks = u64::try_from(now)
-            .ok()?
-            .checked_sub(info.PerformanceCount)?;
-        let frequency = u64::try_from(frequency).ok().filter(|f| *f > 0)?;
-        return Some(Duration::from_secs_f64(ticks as f64 / frequency as f64));
-    }
-    thread_local! {
-        static TICK_ORIGIN: (std::time::Instant, u32) =
-            (std::time::Instant::now(), unsafe { GetTickCount() });
-    }
-    let (origin, origin_tick) = TICK_ORIGIN.with(|origin| *origin);
-    let since_origin = info.dwTime.wrapping_sub(origin_tick);
-    if since_origin > u32::MAX / 2 {
-        return None;
-    }
-    let sampled = origin + Duration::from_millis(u64::from(since_origin));
-    Some(std::time::Instant::now().saturating_duration_since(sampled))
 }
