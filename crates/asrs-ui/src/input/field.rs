@@ -403,6 +403,12 @@ impl<M: FieldModel> TextField<M> {
         });
     }
 
+    /// Where the editor puts a caret before byte `at` of its text, in window px.
+    pub fn caret_x(&self, at: usize, cx: &App) -> Option<Pixels> {
+        let bounds = self.editor.read(cx).range_to_bounds(&(at..at))?;
+        Some(bounds.origin.x)
+    }
+
     /// The selected text of its editor.
     pub fn selected_text(&self, cx: &App) -> String {
         let editor = self.editor.read(cx);
@@ -820,7 +826,7 @@ impl<M: FieldModel> Render for TextField<M> {
         let (top, dy) = split(ey, scale);
         let (right, _) = split(ex + ew, scale);
         let (bottom, _) = split(ey + eh, scale);
-        let (shown, selected, marked) = self.editor.update(cx, |editor, cx| {
+        let (editor_value, selected, marked) = self.editor.update(cx, |editor, cx| {
             editor.set_text_align(
                 match style.align {
                     Align::Center => TextAlign::Center,
@@ -833,7 +839,7 @@ impl<M: FieldModel> Render for TextField<M> {
             (editor.value(), editor.selected_range(), marked)
         });
         let shown = if focused {
-            shown.to_string()
+            editor_value.to_string()
         } else {
             self.value.shown().to_owned()
         };
@@ -898,7 +904,13 @@ impl<M: FieldModel> Render for TextField<M> {
                             .text_size(px(style.font.size))
                             .line_height(line_height)
                             .text_color(clear)
-                            .child(Input::new(&self.editor)),
+                            .child(text::as_drawn(
+                                cx,
+                                &style.font,
+                                &editor_value.to_string(),
+                                scale,
+                                Input::new(&self.editor),
+                            )),
                     ),
             );
         let subpixel = (self.subpixel.0 + dx, self.subpixel.1 + dy);
