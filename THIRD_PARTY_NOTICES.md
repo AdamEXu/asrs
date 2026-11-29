@@ -280,8 +280,9 @@ standalone `Cargo.toml` in `asrs-libm-lgpl/`.
   `crates/asrs-ui/src/selection/` (text selection), `crates/asrs-ui/src/fluent_arrow.rs`
   (`NativeThemeFluent`'s icon-font arrows), and behaviour reproduced in
   `crates/asrs-ui` (SVG painting, filters, theme), `crates/asrs-app/src/views/page_text.rs`
-  (autoscroll), `crates/asrs-canvas/src/text/caret.rs` (word boundaries) and
-  `crates/asrs-live/src/timers.rs` (`DOMTimer` scheduling)
+  (autoscroll), `crates/asrs-canvas/src/text/caret.rs` (word boundaries),
+  `crates/asrs-live/src/timers.rs` (`DOMTimer` scheduling) and
+  `vendor/gpui-pre/src/gestures/chromium_velocity_tracker.rs` (touch velocity tracking)
 
 ## ICU, CLDR and Unicode data
 
