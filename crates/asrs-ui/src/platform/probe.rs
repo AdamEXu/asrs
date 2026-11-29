@@ -325,6 +325,12 @@ pub fn foreground_window() -> Option<u32> {
     imp::probe::foreground_window()
 }
 
+/// Brings another process's window to the foreground, which the foreground process may do.
+#[cfg(windows)]
+pub fn set_foreground_window(number: u32) -> bool {
+    imp::probe::set_foreground_window(number)
+}
+
 pub fn warp_cursor(x: f64, y: f64) {
     imp::probe::warp_cursor(x, y);
 }

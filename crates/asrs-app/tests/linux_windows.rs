@@ -958,6 +958,7 @@ mod tooltip_checks {
     use super::{Electron, Report, SHIFT, handle_of, scale, sleep, with_window};
 
     const TOOLTIP_TITLE: &str = "Close tab";
+    const LETTER: u32 = 0x61;
 
     struct Titled;
 
@@ -997,12 +998,12 @@ mod tooltip_checks {
 
     /// A hovered window's tooltip: its window, its pixels once it has settled, the window with the
     /// keyboard focus while it shows, and whether a tooltip shows after a Shift press, after the
-    /// pointer then moves on in the window, and after the pointer leaves the window.
+    /// pointer then moves on, after an A, after another move, and after the pointer leaves.
     struct Seen {
         tip: RootChild,
         image: Option<WindowImage>,
         focus: Option<u32>,
-        after: [bool; 3],
+        after: Vec<bool>,
     }
 
     async fn seen(
@@ -1016,25 +1017,29 @@ mod tooltip_checks {
         let [l, t, r, b] = tip.rect;
         let image = probe::screen_image(l, t, r - l, b - t);
         let focus = probe::foreground_window();
-        probe::post_keys(&[SHIFT]);
-        sleep(cx, 700).await;
-        let key = new_child(before).is_some();
-        probe::post_mouse(MouseAction::Drag, x + 3.0, y);
-        sleep(cx, 1500).await;
-        let moved = new_child(before).is_some();
+        let mut after = Vec::new();
+        for (i, key) in [SHIFT, LETTER].into_iter().enumerate() {
+            probe::post_keys(&[key]);
+            sleep(cx, 700).await;
+            after.push(new_child(before).is_some());
+            probe::post_mouse(MouseAction::Drag, (x + 3.0 * (i + 1) as f64).round(), y);
+            sleep(cx, 1500).await;
+            after.push(new_child(before).is_some());
+        }
+        let from = x + 6.0;
         let out = left - 30.0;
         for step in 1..=5 {
-            let at = x + 3.0 + (out - x - 3.0) * f64::from(step) / 5.0;
+            let at = from + (out - from) * f64::from(step) / 5.0;
             probe::post_mouse(MouseAction::Drag, at.round(), y);
             sleep(cx, 40).await;
         }
         sleep(cx, 700).await;
-        let gone = new_child(before).is_some();
+        after.push(new_child(before).is_some());
         Seen {
             tip,
             image,
             focus,
-            after: [key, moved, gone],
+            after,
         }
     }
 
@@ -1137,7 +1142,7 @@ mod tooltip_checks {
             ),
         );
         report.check(
-            "tooltip: shows after Shift, a move and leaving as Electron's",
+            "tooltip: shows after Shift, a move, A, a move and leaving as Electron's",
             ours.after == theirs.after,
             format!("{:?}, Electron's {:?}", ours.after, theirs.after),
         );

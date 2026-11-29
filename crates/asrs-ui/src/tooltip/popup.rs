@@ -73,12 +73,13 @@ fn wrap(text: &str, room: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<Stri
     lines
 }
 
-/// `kColorTooltipBackground` and `kColorTooltipForeground`, `0xRRGGBBAA`: a GTK theme's on
-/// Linux.
+/// `kColorTooltipBackground` and `kColorTooltipForeground`, `0xRRGGBBAA`: `UiColorMixer`'s
+/// recipes over Chromium 142's primary colours, `#1f1f1f` on white in light mode and `#e3e3e3`
+/// on `#1f1f1f` in dark, or a GTK theme's on Linux.
 fn colors(gtk: Option<TooltipStyle>, appearance: Appearance) -> [u32; 2] {
     match gtk {
         Some(gtk) => [gtk.background, gtk.foreground],
-        None => appearance.pick([0xffffffff, 0x3d3e40ff], [0x292a2dff, 0xcfd1d4ff]),
+        None => appearance.pick([0xffffffff, 0x3c3c3cff], [0x1f1f1fff, 0xcacacaff]),
     }
 }
 

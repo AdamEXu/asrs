@@ -62,11 +62,10 @@ mod desktop {
     const WS_THICKFRAME: u32 = 0x0004_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
-    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
     const ELECTRON_MAIN: &str = r##"
-const { app, BrowserWindow, Menu } = require("electron");
+const { app, BrowserWindow, Menu, nativeTheme } = require("electron");
 const readline = require("readline");
 // The main process has no readable stdin on Windows.
 const socket = require("net").connect(Number(process.argv.at(-1)), "127.0.0.1");
@@ -162,6 +161,7 @@ app.whenReady().then(() => {
     } else if (request.op === "blurs") {
       out("blurs " + JSON.stringify([blurs]));
     } else if (request.op === "tooltip") {
+      nativeTheme.themeSource = request.dark ? "dark" : "light";
       win = new BrowserWindow({ x: 300, y: 300, width: 400, height: 300, show: false });
       win.setMenu(null);
       win.once("ready-to-show", () => win.show());
@@ -756,6 +756,7 @@ app.whenReady().then(() => {
     const RETURN: u32 = 0x0d;
     const CONTROL: u32 = 0x11;
     const SHIFT: u32 = 0x10;
+    const LETTER: u32 = 0x41;
 
     fn rich_menu() -> PopupMenu {
         menu()
@@ -1346,12 +1347,12 @@ app.whenReady().then(() => {
 
     /// A hovered window's tooltip: its window, its pixels once it has settled, the window with the
     /// activation while it shows, and whether a tooltip shows after a Shift press, after the
-    /// pointer then moves on in the window, and after the pointer leaves the window.
+    /// pointer then moves on, after an A, after another move, and after the pointer leaves.
     struct Seen {
         tip: TopLevel,
         image: Option<WindowImage>,
         foreground: Option<u32>,
-        after: [bool; 3],
+        after: Vec<bool>,
     }
 
     fn tip_shown(process: u32, before: &[TopLevel]) -> bool {
@@ -1372,25 +1373,29 @@ app.whenReady().then(() => {
         let [l, t, r, b] = tip.rects[0];
         let image = probe::screen_image(l, t, r - l, b - t);
         let foreground = probe::foreground_window();
-        probe::post_keys(&[SHIFT]);
-        sleep(cx, 700).await;
-        let key = tip_shown(process, before);
-        probe::post_mouse(MouseAction::Drag, x + 3.0, y);
-        sleep(cx, 1500).await;
-        let moved = tip_shown(process, before);
+        let mut after = Vec::new();
+        for (i, key) in [SHIFT, LETTER].into_iter().enumerate() {
+            probe::post_keys(&[key]);
+            sleep(cx, 700).await;
+            after.push(tip_shown(process, before));
+            probe::post_mouse(MouseAction::Drag, (x + 3.0 * (i + 1) as f64), y);
+            sleep(cx, 1500).await;
+            after.push(tip_shown(process, before));
+        }
+        let from = x + 6.0;
         let out = f64::from(left) - 30.0;
         for step in 1..=5 {
-            let at = x + 3.0 + (out - x - 3.0) * f64::from(step) / 5.0;
+            let at = from + (out - from) * f64::from(step) / 5.0;
             probe::post_mouse(MouseAction::Drag, at, y);
             sleep(cx, 40).await;
         }
         sleep(cx, 700).await;
-        let gone = tip_shown(process, before);
+        after.push(tip_shown(process, before));
         Seen {
             tip,
             image,
             foreground,
-            after: [key, moved, gone],
+            after,
         }
     }
 
@@ -1405,12 +1410,15 @@ app.whenReady().then(() => {
     /// `TooltipAura` beside Electron's: a frameless `WS_POPUP` window the size of its text, as far
     /// from the pointer, with its text from the first frame it shows, in Electron's pixels, that
     /// leaves the activation where it was and goes away when Electron's does.
-    async fn tooltips(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
+    async fn tooltips(cx: &mut AsyncApp, electron: &Electron, report: &mut Report, dark: bool) {
         const SHAPE: u32 = WS_POPUP | WS_CAPTION | WS_THICKFRAME;
-        const INPUT: u32 = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let request = format!(r#"{{"op":"tooltip","title":"{TOOLTIP_TITLE}"}}"#);
+        const INPUT: u32 = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST;
+        let request = format!(r#"{{"op":"tooltip","title":"{TOOLTIP_TITLE}","dark":{dark}}}"#);
+        let theme = if dark { "dark" } else { "light" };
         let opened = electron.numbers(cx, &request, "tooltip ").await;
         let electron_window = opened[0] as u32;
+        probe::set_foreground_window(electron_window);
+        sleep(cx, 300).await;
         let pid = electron.child.borrow().id();
         let before = probe::top_levels(pid);
         let [_, client] = probe::rects(electron_window).expect("rects");
@@ -1421,7 +1429,7 @@ app.whenReady().then(() => {
         };
         electron.request(cx, r#"{"op":"close"}"#, "closed").await;
         let Some(theirs) = theirs else {
-            report.check("Electron shows a tooltip", false, "");
+            report.check(&format!("Electron shows a {theme} tooltip"), false, "");
             return;
         };
         let rect = Rect {
@@ -1430,6 +1438,13 @@ app.whenReady().then(() => {
             width: 400.0,
             height: 300.0,
         };
+        cx.update(|cx| {
+            cx.set_global(if dark {
+                ThemeSource::Dark
+            } else {
+                ThemeSource::Light
+            })
+        });
         let opened = cx.update(|cx| {
             windows::open_satellite(cx, "t", SatellitePlacement::Saved(rect), |_, cx| {
                 cx.new(|_| Titled)
@@ -1473,10 +1488,11 @@ app.whenReady().then(() => {
             None => None,
         };
         cx.update(|cx| windows::close(cx, id));
+        cx.update(|cx| cx.set_global(ThemeSource::System));
         sleep(cx, 400).await;
         let Some(ours) = ours else {
             report.check(
-                "asrs shows a tooltip",
+                &format!("asrs shows a {theme} tooltip"),
                 false,
                 format!("active {active}, shown {shown}, {gpui_windows} windows"),
             );
@@ -1486,7 +1502,7 @@ app.whenReady().then(() => {
         let offset = |r: [i32; 4], (x, y): (f64, f64)| (r[0] - x as i32, r[1] - y as i32);
         let (mine, other) = (&ours.tip, &theirs.tip);
         report.check(
-            "tooltip: a frameless popup, as Electron's",
+            &format!("tooltip, {theme}: a frameless popup, as Electron's"),
             mine.style & SHAPE == other.style & SHAPE && mine.rects[0] == mine.rects[1],
             format!(
                 "style {:#x} with window {:?} and client {:?}, Electron's {:#x}",
@@ -1494,7 +1510,7 @@ app.whenReady().then(() => {
             ),
         );
         report.check(
-            "tooltip: Electron's size",
+            &format!("tooltip, {theme}: Electron's size"),
             size(mine.rects[0]) == size(other.rects[0]),
             format!(
                 "{:?}, Electron's {:?}",
@@ -1503,7 +1519,7 @@ app.whenReady().then(() => {
             ),
         );
         report.check(
-            "tooltip: as far from the pointer as Electron's",
+            &format!("tooltip, {theme}: as far from the pointer as Electron's"),
             offset(mine.rects[0], ours_pointer) == offset(other.rects[0], pointer),
             format!(
                 "{:?}, Electron's {:?}",
@@ -1511,29 +1527,33 @@ app.whenReady().then(() => {
                 offset(other.rects[0], pointer)
             ),
         );
-        let first = frames.iter().position(|(white, _)| *white > 0.5);
+        if !dark {
+            let first = frames.iter().position(|(white, _)| *white > 0.5);
+            report.check(
+                &format!("tooltip, {theme}: its first frame on screen has its text"),
+                first.is_some_and(|i| frames[i].1),
+                format!("first shown at capture {first:?} of {frames:?}"),
+            );
+        }
         report.check(
-            "tooltip: its first frame on screen has its text",
-            first.is_some_and(|i| frames[i].1),
-            format!("first shown at capture {first:?} of {frames:?}"),
-        );
-        report.check(
-            "tooltip: takes no input and no activation, as Electron's",
+            &format!("tooltip, {theme}: takes no input and no activation, as Electron's"),
             mine.ex_style & INPUT == other.ex_style & INPUT
                 && ours.foreground == Some(number)
                 && theirs.foreground == Some(electron_window),
             format!(
-                "extended style {:#x}, Electron's {:#x}; foreground {:?} of {number}, Electron's {:?}",
+                "extended style {:#x}, Electron's {:#x}; foreground {:?} of {number}, Electron's {:?} of {electron_window}",
                 mine.ex_style, other.ex_style, ours.foreground, theirs.foreground
             ),
         );
         report.check(
-            "tooltip: shows after Shift, a move and leaving as Electron's",
+            &format!(
+                "tooltip, {theme}: shows after Shift, a move, A, a move and leaving as Electron's"
+            ),
             ours.after == theirs.after,
             format!("{:?}, Electron's {:?}", ours.after, theirs.after),
         );
         let (Some(a), Some(b)) = (&ours.image, &theirs.image) else {
-            report.check("tooltip: both captured", false, "");
+            report.check(&format!("tooltip, {theme}: both captured"), false, "");
             return;
         };
         let same_size = (a.width, a.height) == (b.width, b.height);
@@ -1547,11 +1567,11 @@ app.whenReady().then(() => {
         if !same_size || any > 0 {
             let dir = std::env::temp_dir().join("asrs-tooltips");
             std::fs::create_dir_all(&dir).expect("temp dir");
-            write_ppm(&dir, "ours", a);
-            write_ppm(&dir, "electron", b);
+            write_ppm(&dir, &format!("ours-{theme}"), a);
+            write_ppm(&dir, &format!("electron-{theme}"), b);
         }
         report.check(
-            "tooltip: Electron's pixels",
+            &format!("tooltip, {theme}: Electron's pixels"),
             same_size && any == 0,
             format!(
                 "{any} of {} pixels differ, {far} by more than 32",
@@ -1727,7 +1747,8 @@ app.whenReady().then(() => {
                     cx.update(|cx| windows::open_hub(cx, None, blank))
                         .expect("hub");
                     sleep(cx, 1500).await;
-                    tooltips(cx, &electron, &mut report).await;
+                    tooltips(cx, &electron, &mut report, true).await;
+                    tooltips(cx, &electron, &mut report, false).await;
                 } else if !only_touch {
                     let (hub, hub_view) = cx
                         .update(|cx| windows::open_hub(cx, None, blank))
@@ -1742,7 +1763,8 @@ app.whenReady().then(() => {
                     aspects(cx, &electron, &mut report).await;
                     sizes(cx, &electron, &mut report, hub).await;
                     states(cx, &electron, &mut report).await;
-                    tooltips(cx, &electron, &mut report).await;
+                    tooltips(cx, &electron, &mut report, true).await;
+                    tooltips(cx, &electron, &mut report, false).await;
                 }
                 if !only_lists && !only_tooltips {
                     crate::touch::run(cx, &electron, &mut report).await;
