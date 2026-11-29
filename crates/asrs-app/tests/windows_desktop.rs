@@ -1541,7 +1541,7 @@ app.whenReady().then(() => {
             electron.request(cx, CLOSE, "closeSelect").await;
             let theirs = Shots { closed, open, down };
             let ours = list_look::ours(cx, &case, anchor[3], 1.0, [DOWN, ESCAPE]).await;
-            for (name, ok, detail) in compare(&case, &theirs, &ours) {
+            for (name, ok, detail) in compare(&case, &theirs, &ours, 1.0) {
                 report.check(&name, ok, detail);
             }
         }
