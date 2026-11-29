@@ -856,9 +856,11 @@ impl TouchGestureRecognizer {
                         )));
                         self.state = TouchGestureState::Caught(touch);
                     } else {
+                        // Chromium starts the long press timer as it handles the press, so a
+                        // press that waited out a stalled thread does not fire at once.
                         self.state = TouchGestureState::Pending {
                             touch,
-                            deadline: now + self.tuning.long_press_duration,
+                            deadline: Instant::now().max(now) + self.tuning.long_press_duration,
                             long_press_offered: false,
                             touch_drag_offered: false,
                         };
@@ -2387,6 +2389,18 @@ mod tests {
             velocity.y
         );
         assert_eq!(velocity.x, 0.);
+    }
+
+    #[test]
+    fn long_press_waits_from_when_the_press_is_handled() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let sampled = Instant::now() - Duration::from_millis(800);
+        recognizer.handle_event_at(
+            &touch_event(TouchId(1), TouchPhase::Started, 10., 10.),
+            sampled,
+        );
+        let (_, remaining) = recognizer.pending_long_press().expect("a pending press");
+        assert!(remaining > Duration::from_millis(400), "{remaining:?}");
     }
 
     fn chromium_tuning() -> GestureTuning {

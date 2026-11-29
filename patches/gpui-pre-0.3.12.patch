@@ -1331,7 +1331,20 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                      };
                      if caught_fling {
                          // A touch that catches a fling is a drag from the
-@@ -690,7 +872,9 @@
+@@ -674,9 +856,11 @@
+                         )));
+                         self.state = TouchGestureState::Caught(touch);
+                     } else {
++                        // Chromium starts the long press timer as it handles the press, so a
++                        // press that waited out a stalled thread does not fire at once.
+                         self.state = TouchGestureState::Pending {
+                             touch,
+-                            deadline: now + self.tuning.long_press_duration,
++                            deadline: Instant::now().max(now) + self.tuning.long_press_duration,
+                             long_press_offered: false,
+                             touch_drag_offered: false,
+                         };
+@@ -690,7 +874,9 @@
                      long_press_offered,
                      touch_drag_offered,
                  } if touch.id == event.id => {
@@ -1342,7 +1355,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                      touch.last_position = event.position;
                      let accumulated = event.position - touch.start_position;
                      if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
-@@ -699,13 +883,19 @@
+@@ -699,13 +885,19 @@
                          // of losing the slop distance.
                          let mut target = event.predicted_position.unwrap_or(event.position);
                          let axis = dominant_axis(accumulated);
@@ -1364,7 +1377,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                              lock_delta_to_axis(&mut delta, axis);
                          }
                          touch.emitted_position = target;
-@@ -742,7 +932,9 @@
+@@ -742,7 +934,9 @@
                      if raw_delta != Point::default() {
                          touch.last_movement = raw_delta;
                      }
@@ -1375,7 +1388,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                      touch.last_position = event.position;
                      let mut target = event.predicted_position.unwrap_or(event.position);
                      let mut delta = target - touch.emitted_position;
-@@ -828,39 +1020,23 @@
+@@ -828,39 +1022,23 @@
                          TouchPhase::Ended,
                      )));
                  }
@@ -1427,7 +1440,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                              // Prediction may have left the content ahead of
                              // the raw release position. Emitting that
                              // correction here would visibly snap the content
-@@ -883,6 +1059,7 @@
+@@ -883,6 +1061,7 @@
                                  speed,
                                  started_at: now,
                                  duration,
@@ -1435,7 +1448,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                                  emitted_distance,
                              });
                          }
-@@ -1012,6 +1189,17 @@
+@@ -1012,6 +1191,17 @@
          if !claimed {
              return;
          }
@@ -1453,7 +1466,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
          let state = mem::replace(&mut self.state, TouchGestureState::Idle);
          self.state = match state {
              TouchGestureState::Pending {
-@@ -1037,10 +1225,10 @@
+@@ -1037,10 +1227,10 @@
      fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
          let momentum = self.momentum.as_mut()?;
          let elapsed = now.duration_since(momentum.started_at);
@@ -1468,7 +1481,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
          // Prediction overshoot can start momentum ahead of its curve. Hold
          // that position until the curve catches up instead of stepping back.
          let step = (distance - momentum.emitted_distance).max(0.);
-@@ -1078,6 +1266,117 @@
+@@ -1078,6 +1268,117 @@
          modifiers: Modifiers::default(),
          touch_phase,
          source: ScrollSource::Touch,
@@ -1586,7 +1599,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
      }
  }
  
-@@ -1987,21 +2286,25 @@
+@@ -1987,21 +2288,25 @@
  
      #[test]
      fn fling_curves_are_sane_for_both_physics() {
@@ -1617,10 +1630,21 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                  "faster flings must travel further: {physics:?}"
              );
          }
-@@ -2086,7 +2389,87 @@
-         assert_eq!(velocity.x, 0.);
+@@ -2087,6 +2392,98 @@
      }
  
+     #[test]
++    fn long_press_waits_from_when_the_press_is_handled() {
++        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
++        let sampled = Instant::now() - Duration::from_millis(800);
++        recognizer.handle_event_at(
++            &touch_event(TouchId(1), TouchPhase::Started, 10., 10.),
++            sampled,
++        );
++        let (_, remaining) = recognizer.pending_long_press().expect("a pending press");
++        assert!(remaining > Duration::from_millis(400), "{remaining:?}");
++    }
++
 +    fn chromium_tuning() -> GestureTuning {
 +        GestureTuning {
 +            scroll_physics: ScrollPhysics::PhysicsBased {
@@ -1680,7 +1704,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
 +        assert!(momentum_speed(&pan_and_release(chromium_tuning(), &moves[..6], 176)).is_none());
 +    }
 +
-     #[test]
++    #[test]
 +    fn chromium_flings_when_either_axis_exceeds_30_pixels_per_second() {
 +        for (velocity, flings) in [(25., false), (35., true)] {
 +            let moves: Vec<_> = (1..=50)
@@ -1705,7 +1729,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
      fn samples_before_a_pause_do_not_contribute_velocity() {
          // Fast motion, then a hold longer than the stopped-finger gap, then
          // a slow nudge: only the motion after the pause describes the
-@@ -2326,6 +2709,7 @@
+@@ -2326,6 +2723,7 @@
              position: point(px(x), px(y)),
              predicted_position: None,
              force: None,
