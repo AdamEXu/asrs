@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 
+use asrs_formats::worker::FileData;
 use asrs_js::string::{JsError, JsString};
 
 use crate::path::PathStyle;
@@ -39,6 +40,12 @@ pub trait Fs {
 
     /// `fs.open(path, "r")`, then `fs.readFile` on the descriptor.
     fn read_file(&self, path: &str) -> Result<Vec<u8>, ReadError>;
+
+    /// [`Fs::read_file`] for a log a worker decodes, keeping a real file open so the worker can
+    /// read it back instead of holding its bytes.
+    fn read_log(&self, path: &str) -> Result<FileData, ReadError> {
+        self.read_file(path).map(FileData::from)
+    }
 
     /// `fs.openSync(path, "r")`, then `fs.readSync` of at most `length` bytes from the start.
     fn read_prefix(&self, path: &str, length: usize) -> Result<Vec<u8>, ReadError> {
@@ -162,6 +169,15 @@ impl Fs for RealFs {
         file.read_to_end(&mut data)
             .map_err(|e| ReadError::Read(node_error("read", path, &e)))?;
         Ok(data)
+    }
+
+    fn read_log(&self, path: &str) -> Result<FileData, ReadError> {
+        let mut file =
+            std::fs::File::open(path).map_err(|e| ReadError::Open(node_error("open", path, &e)))?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)
+            .map_err(|e| ReadError::Read(node_error("read", path, &e)))?;
+        Ok(FileData::from_file(data, file))
     }
 
     fn read_prefix(&self, path: &str, length: usize) -> Result<Vec<u8>, ReadError> {

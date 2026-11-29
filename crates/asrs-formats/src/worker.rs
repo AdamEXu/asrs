@@ -2,6 +2,8 @@
 //! `HistoricalDataSource_WorkerResponse`) and the thread each worker runs on.
 
 use std::cell::RefCell;
+use std::fs::File;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -10,9 +12,66 @@ use std::thread::JoinHandle;
 use asrs_js::string::JsString;
 use asrs_log::log::{SerializedLog, SerializedLogField};
 
+/// One file main read. `file` is the open file `bytes` were read from, kept only where main read
+/// a file the user chose, so a worker can drop `bytes` and read them back from disk.
+#[derive(Clone)]
+pub struct FileData {
+    bytes: Arc<[u8]>,
+    file: Option<Arc<File>>,
+}
+
+impl FileData {
+    pub fn from_file(bytes: Vec<u8>, file: File) -> Self {
+        FileData {
+            bytes: bytes.into(),
+            file: Some(Arc::new(file)),
+        }
+    }
+
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+
+    pub fn into_parts(self) -> (Arc<[u8]>, Option<Arc<File>>) {
+        (self.bytes, self.file)
+    }
+}
+
+impl Deref for FileData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl From<Arc<[u8]>> for FileData {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        FileData { bytes, file: None }
+    }
+}
+
+impl From<Vec<u8>> for FileData {
+    fn from(bytes: Vec<u8>) -> Self {
+        FileData {
+            bytes: bytes.into(),
+            file: None,
+        }
+    }
+}
+
+impl From<&[u8]> for FileData {
+    fn from(bytes: &[u8]) -> Self {
+        FileData {
+            bytes: bytes.into(),
+            file: None,
+        }
+    }
+}
+
 pub enum Request {
     /// `request.data`: one slot per file main read; `None` is a file that could not be read.
-    Start(Vec<Option<Arc<[u8]>>>),
+    Start(Vec<Option<FileData>>),
     ParseField(JsString),
 }
 
