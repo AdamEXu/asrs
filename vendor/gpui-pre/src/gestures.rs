@@ -7,6 +7,9 @@
 //! [`ScrollEvent`](crate::ScrollEvent)s, including post-release
 //! momentum. Long presses and touch drags can be claimed by element listeners.
 
+#[expect(dead_code)]
+pub(crate) mod chromium_velocity_tracker;
+
 use std::collections::VecDeque;
 use std::mem;
 use std::time::Duration;
