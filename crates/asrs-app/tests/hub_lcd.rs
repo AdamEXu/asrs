@@ -113,6 +113,48 @@ fn console_header_is_lcd_only_while_the_console_scrolls(scale: f32) {
     }
 }
 
+fn selected_row_lcd_runs(scale: f32, columns: usize) -> u64 {
+    let mut headless = HeadlessCapture::new(Arc::new(())).expect("headless app");
+    headless
+        .context()
+        .update(|cx| TextSystem::set_backend(cx, Box::new(Blocks), Some(lut())));
+    let mut page = Page::open(&mut headless, scale);
+    let id = page.window.window_id();
+    page.headless
+        .context()
+        .update(|cx| TextSystem::set_grayscale(cx, id));
+    let keys: Vec<String> = (0..columns).map(|i| format!("/Value{i}")).collect();
+    page.model(|model| {
+        let mut log = model.page().shared_log().borrow_mut();
+        for (column, key) in keys.iter().enumerate() {
+            for i in 0..200 {
+                let value = (1000 * column + i) as f64;
+                log.put_number(&JsString::from(key.as_str()), i as f64 / 10.0, value)
+                    .unwrap();
+            }
+        }
+    });
+    let fields = JsValue::Array(keys.iter().map(|k| JsValue::string(k)).collect());
+    page.open_tab(TabType::Table, &fields);
+    page.frames(3);
+    let lcd = |page: &mut Page<'_>| page.headless.context().update(|cx| TextSystem::stats(cx, id).lcd);
+    let before = lcd(&mut page);
+    page.selection(|selection| selection.set_selected_time(0.5));
+    page.frames(3);
+    let runs = lcd(&mut page) - before;
+    page.close();
+    runs
+}
+
+fn selected_rows_are_grayscale_past_the_timestamp(scale: f32) {
+    let one = selected_row_lcd_runs(scale, 1);
+    let three = selected_row_lcd_runs(scale, 3);
+    assert_eq!(
+        one, three,
+        "{scale}x: selecting a row draws {one} LCD runs with one column and {three} with three"
+    );
+}
+
 fn main() {
     if !cfg!(any(target_os = "macos", target_os = "linux")) {
         println!("hub lcd: skipped, no headless renderer on this platform");
@@ -120,6 +162,7 @@ fn main() {
     }
     for scale in [1.0, 2.0] {
         console_header_is_lcd_only_while_the_console_scrolls(scale);
+        selected_rows_are_grayscale_past_the_timestamp(scale);
     }
     println!("hub_lcd: ok");
 }
