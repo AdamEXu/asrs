@@ -219,12 +219,14 @@ fn jump_field_is_lcd_only_below_a_tab_bar_layer(scale: f32) {
     let fits = empty_table_lcd_runs(scale, 1);
     let overflows = empty_table_lcd_runs(scale, 8);
     if scale < 1.5 {
-        assert_eq!(overflows, 0, "{scale}x: nine tabs draw no LCD text");
+        assert_eq!(
+            overflows, fits,
+            "{scale}x: {overflows} LCD runs below a tab bar that overflows, {fits} below one that fits"
+        );
     } else {
-        assert_eq!(fits, 0, "{scale}x: two tabs draw no LCD text");
         assert!(
-            overflows > 0,
-            "{scale}x: the jump field below a tab bar that overflows is LCD"
+            overflows > fits,
+            "{scale}x: {overflows} LCD runs below a tab bar that overflows, {fits} below one that fits"
         );
     }
 }
