@@ -523,6 +523,12 @@ pub fn opaque_background(composited: bool, child: impl IntoElement) -> TextLayer
     }
 }
 
+/// Whether Chromium makes a scroller of the page with no opaque background, one that `overflows`,
+/// a layer of its own: only where it prefers compositing to LCD text.
+pub fn composited_scroller(overflows: bool, scale: f32) -> bool {
+    overflows && scale >= PREFER_COMPOSITING
+}
+
 /// An [`opaque_background`] that is `position: sticky`: a layer of its own only while its scroller
 /// `scrolls`, at any scale. Upstream's empty table draws its sticky jump field grayscale at 1x.
 pub fn sticky_background(scrolls: bool, child: impl IntoElement) -> TextLayer {

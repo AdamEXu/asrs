@@ -543,12 +543,13 @@ fn with_controller<R>(
 
 impl<H: FrameHost> HubFrame<H> {
     /// The displayed table's renderer element over `rect` (`div.renderer-content`), if the
-    /// displayed tab is a table.
+    /// displayed tab is a table. `bar_layer`: the tab bar is a layer of its own.
     pub(super) fn table_element(
         &mut self,
         rect: [f64; 4],
         appearance: Appearance,
         scale: f32,
+        bar_layer: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
@@ -638,7 +639,7 @@ impl<H: FrameHost> HubFrame<H> {
         let mut root = div().absolute().left_0().top_0().size_full();
         root = root.child(hand_icon(rect, hand, dark, grid));
         root = root.child(self.table_body(
-            &view, &dom, jump, rect, appearance, grid, selected, window, cx,
+            &view, &dom, jump, rect, appearance, grid, selected, bar_layer, window, cx,
         ));
         if let Some(extent) = self.table_extent(cx) {
             root = root.child(self.area_bars(Area::Table(shown.key.clone()), extent, cx));
@@ -664,6 +665,7 @@ impl<H: FrameHost> HubFrame<H> {
         appearance: Appearance,
         grid: Grid,
         selected: Option<Selected>,
+        bar_layer: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -931,7 +933,9 @@ impl<H: FrameHost> HubFrame<H> {
             .title("Go to timestamp")
             .on_click(cx.listener(|frame, _, _, cx| frame.table_jump(cx)));
         let button_at = [first[0] + JUMP_BUTTON_LEFT, y + BUTTON_TOP];
-        header = header
+        let corner = div()
+            .absolute()
+            .inset_0()
             .child(header_cell(
                 grid,
                 first_cell,
@@ -995,6 +999,9 @@ impl<H: FrameHost> HubFrame<H> {
             .child(text::scroller(overflows, cells))
             .child(text::sticky_background(overflows, first_cells))
             .child(text::sticky_background(overflows, header))
+            // Over a tab bar that is a layer, its shadows are layers too, and Blink merges the
+            // corner just below `div.tab-bar-shadow-left` into that one, not into the page's.
+            .child(text::sticky_background(overflows || bar_layer, corner))
             .into_any_element()
     }
 }
