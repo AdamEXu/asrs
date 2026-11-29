@@ -6,10 +6,12 @@ diff --git a/src/app/headless_app_context.rs b/src/app/headless_app_context.rs
  //! Cross-platform headless app context for tests that need real text shaping.
  //!
  //! This replaces the macOS-only `HeadlessMetalAppContext` with a platform-neutral
-@@ -161,6 +162,51 @@ impl HeadlessAppContext {
+@@ -159,6 +160,51 @@
+     ) -> Result<R> {
+         let mut app = self.app.borrow_mut();
          app.update_window(window, f)
-     }
- 
++    }
++
 +    /// Simulates the window moving to a display with a different scale factor.
 +    pub fn simulate_scale_factor_change(&mut self, window: AnyWindowHandle, scale_factor: f32) {
 +        let test_window = {
@@ -53,11 +55,9 @@ diff --git a/src/app/headless_app_context.rs b/src/app/headless_app_context.rs
 +        }
 +        self.run_until_parked();
 +        should_close
-+    }
-+
+     }
+ 
      /// Captures a screenshot from a window.
-     ///
-     /// Requires that the context was created with a renderer factory that
 diff --git a/src/elements/div.rs b/src/elements/div.rs
 --- a/src/elements/div.rs
 +++ b/src/elements/div.rs
@@ -66,7 +66,7 @@ diff --git a/src/elements/div.rs b/src/elements/div.rs
  //! Div is the central, reusable element that most GPUI trees will be built from.
  //! It functions as a container for other elements, and provides a number of
  //! useful features for laying out and styling its children as well as binding
-@@ -2612,6 +2613,11 @@ impl Interactivity {
+@@ -2612,6 +2613,11 @@
                                          // to the first item in the whole window instead of its own.
                                          if let Some(focus_handle) = &self.tracked_focus_handle {
                                              window.next_frame.tab_stops.insert(focus_handle);
@@ -78,7 +78,7 @@ diff --git a/src/elements/div.rs b/src/elements/div.rs
                                          }
                                          if let Some(hitbox) = hitbox {
                                              #[cfg(debug_assertions)]
-@@ -5000,6 +5006,7 @@ mod tests {
+@@ -5000,6 +5006,7 @@
                          position: touch_position,
                          predicted_position: None,
                          force: None,
@@ -86,7 +86,7 @@ diff --git a/src/elements/div.rs b/src/elements/div.rs
                      }
                      .to_platform_input(),
                      cx,
-@@ -5026,6 +5033,7 @@ mod tests {
+@@ -5026,6 +5033,7 @@
                          position: moved_position,
                          predicted_position: None,
                          force: None,
@@ -94,7 +94,7 @@ diff --git a/src/elements/div.rs b/src/elements/div.rs
                      }
                      .to_platform_input(),
                      cx,
-@@ -5047,6 +5055,7 @@ mod tests {
+@@ -5047,6 +5055,7 @@
                          position: moved_position,
                          predicted_position: None,
                          force: None,
@@ -102,7 +102,7 @@ diff --git a/src/elements/div.rs b/src/elements/div.rs
                      }
                      .to_platform_input(),
                      cx,
-@@ -5331,6 +5340,7 @@ mod tests {
+@@ -5331,6 +5340,7 @@
                      phase: TouchPhase::Started,
                      position: point(px(75.), px(75.)),
                      force: None,
@@ -110,7 +110,7 @@ diff --git a/src/elements/div.rs b/src/elements/div.rs
                      predicted_position: None,
                  };
                  window.dispatch_event(started.clone().to_platform_input(), cx);
-@@ -5390,6 +5400,7 @@ mod tests {
+@@ -5390,6 +5400,7 @@
                              position: point(px(75.), px(vertical_position)),
                              predicted_position: None,
                              force: None,
@@ -879,12 +879,12 @@ diff --git a/src/gestures/chromium_velocity_tracker.rs b/src/gestures/chromium_v
 +    fn horizon_excludes_movement_over_100ms_old() {
 +        let mut state = VelocityTrackerState::new(VelocityTrackerStrategy::Lsq2);
 +        add_one(&mut state, MotionAction::Down, 0, 0, 0., 0.);
-+        for step in 1..=60 {
-+            let at = step * 5_000;
-+            let x = if at <= 200_000 {
++        for step in 1..=30 {
++            let at = step * 10_000;
++            let x = if at <= 150_000 {
 +                at as f32 / 1_000.
 +            } else {
-+                400. - (at - 200_000) as f32 / 2_000.
++                150. - (at - 150_000) as f32 / 2_000.
 +            };
 +            add_one(&mut state, MotionAction::Move, at, 0, x, 0.);
 +        }
@@ -1010,14 +1010,19 @@ diff --git a/src/gestures.rs b/src/gestures.rs
  //! [`ScrollEvent`](crate::ScrollEvent)s, including post-release
  //! momentum. Long presses and touch drags can be claimed by element listeners.
  
-+#[expect(dead_code)]
-+pub(crate) mod chromium_velocity_tracker;
++#[cfg_attr(not(test), expect(dead_code))]
++mod chromium_velocity_tracker;
 +
  use std::collections::VecDeque;
  use std::mem;
  use std::time::Duration;
-@@ -15,8 +19,8 @@ use smallvec::SmallVec;
+@@ -13,10 +17,13 @@
+ use scheduler::Instant;
+ use smallvec::SmallVec;
  
++use self::chromium_velocity_tracker::{
++    MotionAction, MotionEvent, PointerSample, VelocityTrackerState, VelocityTrackerStrategy,
++};
  use crate::{
      Axis, GestureEvent, InputEvent, IsZero, Modifiers, MouseButton, MouseDownEvent, MouseEvent,
 -    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent,
@@ -1027,10 +1032,17 @@ diff --git a/src/gestures.rs b/src/gestures.rs
  };
  
  const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
-@@ -123,6 +127,13 @@ pub struct GestureTuning {
-     /// Minimum release velocity, in pixels per second, required to start
-     /// scroll momentum.
+@@ -120,9 +127,18 @@
+     pub long_press_duration: Duration,
+     /// How scroll momentum decelerates after a fling.
+     pub scroll_physics: ScrollPhysics,
+-    /// Minimum release velocity, in pixels per second, required to start
+-    /// scroll momentum.
++    /// Minimum release speed, in pixels per second, required to start
++    /// scroll momentum with [`FlingVelocity::Gpui`].
      pub min_fling_velocity: f32,
++    /// How the release velocity of a pan is measured, and when it flings.
++    pub fling_velocity: FlingVelocity,
 +    /// Whether a pan leaves out the slop it crossed, as Chromium's do, rather
 +    /// than catching the content up to the finger.
 +    pub pan_from_slop: bool,
@@ -1041,16 +1053,41 @@ diff --git a/src/gestures.rs b/src/gestures.rs
  }
  
  impl Default for GestureTuning {
-@@ -134,6 +145,8 @@ impl Default for GestureTuning {
+@@ -134,10 +150,33 @@
              long_press_duration: Duration::from_millis(500),
              scroll_physics: ScrollPhysics::ios(),
              min_fling_velocity: 50.,
++            fling_velocity: FlingVelocity::Gpui,
 +            pan_from_slop: false,
 +            touch_drags_pan: false,
          }
      }
  }
-@@ -166,6 +179,16 @@ pub enum ScrollPhysics {
+ 
++/// How a pan's release velocity is measured, and whether it is fast enough
++/// to fling.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum FlingVelocity {
++    /// A quadratic fit over the last 100ms, ignoring samples before a 40ms
++    /// pause, flinging at [`GestureTuning::min_fling_velocity`] or faster
++    /// and capped at 8000 pixels per second.
++    Gpui,
++    /// Chromium's Aura gesture detector: the `LSQ2_RESTRICTED` velocity
++    /// tracker, each axis clamped to `max`, flinging when either axis is
++    /// faster than `min` (`GestureConfiguration`'s `min_fling_velocity` and
++    /// `max_fling_velocity`).
++    Chromium {
++        /// Pixels per second one axis must exceed.
++        min: f32,
++        /// Pixels per second each axis is clamped to.
++        max: f32,
++    },
++}
++
+ /// How free scrolling decelerates after a fling.
+ ///
+ /// This models deceleration only. Boundary behavior — bouncing, edge glow,
+@@ -166,6 +205,16 @@
          /// further in pixels on a denser screen.
          pixels_per_inch: f32,
      },
@@ -1067,16 +1104,17 @@ diff --git a/src/gestures.rs b/src/gestures.rs
  }
  
  impl ScrollPhysics {
-@@ -211,13 +234,20 @@ impl ScrollPhysics {
+@@ -210,14 +259,21 @@
+                 let deceleration = friction_spline::deceleration(speed, friction, pixels_per_inch);
                  let seconds = (deceleration / (friction_spline::deceleration_rate() - 1.)).exp();
                  Duration::from_secs_f64(seconds)
-             }
++            }
 +            Self::PhysicsBased { .. } => {
 +                if speed <= 0. {
 +                    return Duration::ZERO;
 +                }
 +                Duration::from_secs_f64(physics_based::duration(speed))
-+            }
+             }
          }
      }
  
@@ -1091,7 +1129,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
          let duration = self.fling_duration(speed);
          if duration.is_zero() {
              return 0.;
-@@ -242,10 +272,105 @@ impl ScrollPhysics {
+@@ -242,10 +298,105 @@
                  let progress = elapsed.as_secs_f64() / duration.as_secs_f64();
                  total_distance as f32 * friction_spline::distance_coefficient(progress as f32)
              }
@@ -1197,7 +1235,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
  /// The fling model of Android's `OverScroller.SplineOverScroller`,
  /// transcribed from AOSP (Apache-2.0). `SPLINE_TIME`, which AOSP uses for
  /// programmatic scroll animations rather than flings, is intentionally not
-@@ -531,6 +656,10 @@ pub(crate) struct TouchGestureRecognizer {
+@@ -531,6 +682,10 @@
      state: TouchGestureState,
      momentum: Option<Momentum>,
      last_tap: Option<CompletedTap>,
@@ -1208,7 +1246,16 @@ diff --git a/src/gestures.rs b/src/gestures.rs
  }
  
  /// A semantic event recognized from raw touches, ready to dispatch through
-@@ -609,6 +738,8 @@ struct Momentum {
+@@ -586,7 +741,7 @@
+     /// Retained across stationary samples so prediction corrections cannot
+     /// reverse a pan when integer browser coordinates repeat.
+     last_movement: Point<Pixels>,
+-    velocity_tracker: VelocityTracker,
++    velocity: TouchVelocity,
+ }
+ 
+ struct CompletedTap {
+@@ -609,6 +764,8 @@
      speed: f32,
      started_at: Instant,
      duration: Duration,
@@ -1217,7 +1264,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
      /// Distance already emitted along `direction`, in pixels.
      emitted_distance: f32,
  }
-@@ -620,14 +751,24 @@ impl TouchGestureRecognizer {
+@@ -620,14 +777,24 @@
              state: TouchGestureState::Idle,
              momentum: None,
              last_tap: None,
@@ -1243,7 +1290,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
      }
  
      fn handle_event_at(
-@@ -636,6 +777,19 @@ impl TouchGestureRecognizer {
+@@ -636,6 +803,19 @@
          now: Instant,
      ) -> SmallVec<[RecognizedTouchGesture; 2]> {
          let mut recognized = SmallVec::new();
@@ -1263,7 +1310,39 @@ diff --git a/src/gestures.rs b/src/gestures.rs
          match event.phase {
              TouchPhase::Started => {
                  let caught_fling = if let Some(momentum) = self.momentum.take() {
-@@ -699,13 +853,19 @@ impl TouchGestureRecognizer {
+@@ -649,15 +829,17 @@
+                     false
+                 };
+                 if matches!(self.state, TouchGestureState::Idle) {
+-                    let mut velocity_tracker = VelocityTracker::default();
+-                    velocity_tracker.push(now, event.position);
+                     let touch = ActiveTouch {
+                         id: event.id,
+                         start_position: event.position,
+                         last_position: event.position,
+                         emitted_position: event.position,
+                         last_movement: Point::default(),
+-                        velocity_tracker,
++                        velocity: TouchVelocity::new(
++                            self.tuning.fling_velocity,
++                            now,
++                            event.position,
++                        ),
+                     };
+                     if caught_fling {
+                         // A touch that catches a fling is a drag from the
+@@ -690,7 +872,9 @@
+                     long_press_offered,
+                     touch_drag_offered,
+                 } if touch.id == event.id => {
+-                    touch.velocity_tracker.push(now, event.position);
++                    touch
++                        .velocity
++                        .push(now, event.position, touch.last_position);
+                     touch.last_position = event.position;
+                     let accumulated = event.position - touch.start_position;
+                     if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
+@@ -699,13 +883,19 @@
                          // of losing the slop distance.
                          let mut target = event.predicted_position.unwrap_or(event.position);
                          let axis = dominant_axis(accumulated);
@@ -1285,9 +1364,54 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                              lock_delta_to_axis(&mut delta, axis);
                          }
                          touch.emitted_position = target;
-@@ -858,9 +1018,15 @@ impl TouchGestureRecognizer {
+@@ -742,7 +932,9 @@
+                     if raw_delta != Point::default() {
+                         touch.last_movement = raw_delta;
+                     }
+-                    touch.velocity_tracker.push(now, event.position);
++                    touch
++                        .velocity
++                        .push(now, event.position, touch.last_position);
+                     touch.last_position = event.position;
+                     let mut target = event.predicted_position.unwrap_or(event.position);
+                     let mut delta = target - touch.emitted_position;
+@@ -828,39 +1020,23 @@
+                         TouchPhase::Ended,
+                     )));
+                 }
+-                TouchGestureState::Panning { touch, axis } if touch.id == event.id => {
+-                    // The release deliberately contributes no velocity
+-                    // sample: it usually repeats the last movement's position
+-                    // with a later timestamp, which would dilute the
+-                    // estimate. But a release long after the last movement
+-                    // means the finger had already stopped, so nothing
+-                    // flings.
+-                    let finger_stopped =
+-                        touch
+-                            .velocity_tracker
+-                            .latest_sample_time()
+-                            .is_none_or(|latest| {
+-                                now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
+-                            });
+-                    let mut velocity = if finger_stopped {
+-                        Point::default()
+-                    } else {
+-                        touch.velocity_tracker.velocity()
+-                    };
+-                    match axis {
+-                        Axis::Vertical => velocity.x = 0.,
+-                        Axis::Horizontal => velocity.y = 0.,
+-                    }
+-                    let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
++                TouchGestureState::Panning { mut touch, axis } if touch.id == event.id => {
++                    let fling = touch.velocity.release(now, axis, &self.tuning);
+                     let mut release_delta = event.position - touch.emitted_position;
+                     lock_delta_to_axis(&mut release_delta, axis);
+-                    if speed >= self.tuning.min_fling_velocity {
++                    if let Some(velocity) = fling {
++                        let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
                          let direction = point(velocity.x / speed, velocity.y / speed);
-                         let speed = speed.min(MAX_FLING_VELOCITY);
+-                        let speed = speed.min(MAX_FLING_VELOCITY);
                          let duration = self.tuning.scroll_physics.fling_duration(speed);
 +                        let viewport = self.viewport.map(|viewport| {
 +                            f32::from(viewport.width) * direction.x.abs()
@@ -1303,7 +1427,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                              // Prediction may have left the content ahead of
                              // the raw release position. Emitting that
                              // correction here would visibly snap the content
-@@ -883,6 +1049,7 @@ impl TouchGestureRecognizer {
+@@ -883,6 +1059,7 @@
                                  speed,
                                  started_at: now,
                                  duration,
@@ -1311,7 +1435,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                                  emitted_distance,
                              });
                          }
-@@ -1012,6 +1179,17 @@ impl TouchGestureRecognizer {
+@@ -1012,6 +1189,17 @@
          if !claimed {
              return;
          }
@@ -1329,7 +1453,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
          let state = mem::replace(&mut self.state, TouchGestureState::Idle);
          self.state = match state {
              TouchGestureState::Pending {
-@@ -1037,10 +1215,10 @@ impl TouchGestureRecognizer {
+@@ -1037,10 +1225,10 @@
      fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
          let momentum = self.momentum.as_mut()?;
          let elapsed = now.duration_since(momentum.started_at);
@@ -1344,7 +1468,125 @@ diff --git a/src/gestures.rs b/src/gestures.rs
          // Prediction overshoot can start momentum ahead of its curve. Hold
          // that position until the curve catches up instead of stepping back.
          let step = (distance - momentum.emitted_distance).max(0.);
-@@ -1987,21 +2165,25 @@ mod tests {
+@@ -1078,6 +1266,117 @@
+         modifiers: Modifiers::default(),
+         touch_phase,
+         source: ScrollSource::Touch,
++    }
++}
++
++/// The release velocity of one touch, measured as [`FlingVelocity`] says.
++enum TouchVelocity {
++    Gpui(VelocityTracker),
++    Chromium {
++        tracker: Box<VelocityTrackerState>,
++        origin: Instant,
++        min: f32,
++        max: f32,
++    },
++}
++
++impl TouchVelocity {
++    fn new(kind: FlingVelocity, now: Instant, position: Point<Pixels>) -> Self {
++        match kind {
++            FlingVelocity::Gpui => {
++                let mut tracker = VelocityTracker::default();
++                tracker.push(now, position);
++                Self::Gpui(tracker)
++            }
++            FlingVelocity::Chromium { min, max } => {
++                let mut this = Self::Chromium {
++                    tracker: Box::new(VelocityTrackerState::new(
++                        VelocityTrackerStrategy::Lsq2Restricted,
++                    )),
++                    origin: now,
++                    min,
++                    max,
++                };
++                this.add_chromium(MotionAction::Down, now, position);
++                this
++            }
++        }
++    }
++
++    fn push(&mut self, now: Instant, position: Point<Pixels>, previous: Point<Pixels>) {
++        match self {
++            Self::Gpui(tracker) => tracker.push(now, position),
++            // `MotionEventAura::OnTouch` drops a move that repeats the last position.
++            Self::Chromium { .. } if position == previous => {}
++            Self::Chromium { .. } => self.add_chromium(MotionAction::Move, now, position),
++        }
++    }
++
++    fn add_chromium(&mut self, action: MotionAction, now: Instant, position: Point<Pixels>) {
++        let Self::Chromium {
++            tracker, origin, ..
++        } = self
++        else {
++            return;
++        };
++        let pointers = [PointerSample {
++            id: 0,
++            x: f32::from(position.x),
++            y: f32::from(position.y),
++        }];
++        tracker.add_event(&MotionEvent {
++            action,
++            time: now.saturating_duration_since(*origin),
++            pointers: &pointers,
++        });
++    }
++
++    /// The velocity to fling at as the touch lifts, locked to `axis`, or
++    /// `None` when the release is too slow to fling.
++    fn release(&mut self, now: Instant, axis: Axis, tuning: &GestureTuning) -> Option<Point<f32>> {
++        let lock = |mut velocity: Point<f32>| {
++            match axis {
++                Axis::Vertical => velocity.x = 0.,
++                Axis::Horizontal => velocity.y = 0.,
++            }
++            velocity
++        };
++        match self {
++            Self::Gpui(tracker) => {
++                // The release deliberately contributes no velocity sample:
++                // it usually repeats the last movement's position with a
++                // later timestamp, which would dilute the estimate. But a
++                // release long after the last movement means the finger had
++                // already stopped, so nothing flings.
++                let finger_stopped = tracker
++                    .latest_sample_time()
++                    .is_none_or(|latest| now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP);
++                if finger_stopped {
++                    return None;
++                }
++                let velocity = lock(tracker.velocity());
++                let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
++                if speed < tuning.min_fling_velocity || speed <= 0. {
++                    return None;
++                }
++                let scale = speed.min(MAX_FLING_VELOCITY) / speed;
++                Some(point(velocity.x * scale, velocity.y * scale))
++            }
++            Self::Chromium { min, max, .. } => {
++                let (min, max) = (*min, *max);
++                self.add_chromium(MotionAction::Up, now, Point::default());
++                let Self::Chromium { tracker, .. } = self else {
++                    return None;
++                };
++                tracker.compute_current_velocity(1000, max);
++                let velocity = point(tracker.x_velocity(0), tracker.y_velocity(0));
++                if velocity.x.abs() <= min && velocity.y.abs() <= min {
++                    return None;
++                }
++                let velocity = lock(velocity);
++                (velocity != Point::default()).then_some(velocity)
++            }
++        }
+     }
+ }
+ 
+@@ -1987,21 +2286,25 @@
  
      #[test]
      fn fling_curves_are_sane_for_both_physics() {
@@ -1375,7 +1617,95 @@ diff --git a/src/gestures.rs b/src/gestures.rs
                  "faster flings must travel further: {physics:?}"
              );
          }
-@@ -2326,6 +2508,7 @@ mod tests {
+@@ -2086,7 +2389,87 @@
+         assert_eq!(velocity.x, 0.);
+     }
+ 
++    fn chromium_tuning() -> GestureTuning {
++        GestureTuning {
++            scroll_physics: ScrollPhysics::PhysicsBased {
++                pixels_per_inch: 96.,
++            },
++            fling_velocity: FlingVelocity::Chromium {
++                min: 30.,
++                max: 17000.,
++            },
++            ..GestureTuning::default()
++        }
++    }
++
++    fn pan_and_release(
++        tuning: GestureTuning,
++        moves: &[(u64, f32)],
++        release_at: u64,
++    ) -> TouchGestureRecognizer {
++        let mut recognizer = TouchGestureRecognizer::new(tuning);
++        let touch = TouchId(1);
++        let now = Instant::now();
++        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 500.), now);
++        let mut y = 500.;
++        for &(at, to) in moves {
++            y = to;
++            recognizer.handle_event_at(
++                &touch_event(touch, TouchPhase::Moved, 100., y),
++                now + Duration::from_millis(at),
++            );
++        }
++        recognizer.handle_event_at(
++            &touch_event(touch, TouchPhase::Ended, 100., y),
++            now + Duration::from_millis(release_at),
++        );
++        recognizer
++    }
++
++    fn momentum_speed(recognizer: &TouchGestureRecognizer) -> Option<f32> {
++        recognizer.momentum.as_ref().map(|momentum| momentum.speed)
++    }
++
++    #[test]
++    fn chromium_flings_at_its_tracker_velocity() {
++        let moves: Vec<_> = (1..=6).map(|i| (i * 16, 500. - i as f32 * 32.)).collect();
++        let speed = momentum_speed(&pan_and_release(chromium_tuning(), &moves, 112))
++            .expect("a flick flings");
++        assert!((speed - 2000.).abs() < 0.5, "{speed}");
++    }
++
++    #[test]
++    fn chromium_waits_80ms_before_a_release_stops_the_fling() {
++        let mut moves: Vec<_> = (1..=6).map(|i| (i * 16, 500. - i as f32 * 32.)).collect();
++        moves.extend((7..=10).map(|i| (i * 16, 308.)));
++        let speed = momentum_speed(&pan_and_release(chromium_tuning(), &moves, 160))
++            .expect("Chromium drops repeated positions and flings from the motion before");
++        assert!((speed - 2000.).abs() < 0.5, "{speed}");
++        assert!(momentum_speed(&pan_and_release(chromium_tuning(), &moves[..6], 176)).is_none());
++    }
++
+     #[test]
++    fn chromium_flings_when_either_axis_exceeds_30_pixels_per_second() {
++        for (velocity, flings) in [(25., false), (35., true)] {
++            let moves: Vec<_> = (1..=50)
++                .map(|i| (i * 10, 500. - velocity * i as f32 / 100.))
++                .collect();
++            let speed = momentum_speed(&pan_and_release(chromium_tuning(), &moves, 510));
++            assert_eq!(speed.is_some(), flings, "{velocity}: {speed:?}");
++            if let Some(speed) = speed {
++                assert!((speed - velocity).abs() < 0.05, "{speed}");
++            }
++        }
++    }
++
++    #[test]
++    fn chromium_never_flings_against_the_pan() {
++        let mut moves: Vec<_> = (1..=8).map(|i| (i * 4, 500. - i as f32 * 10.)).collect();
++        moves.extend([(36, 425.), (40, 430.), (44, 435.)]);
++        assert!(momentum_speed(&pan_and_release(chromium_tuning(), &moves, 48)).is_none());
++    }
++
++    #[test]
+     fn samples_before_a_pause_do_not_contribute_velocity() {
+         // Fast motion, then a hold longer than the stopped-finger gap, then
+         // a slow nudge: only the motion after the pause describes the
+@@ -2326,6 +2709,7 @@
              position: point(px(x), px(y)),
              predicted_position: None,
              force: None,
@@ -1386,7 +1716,7 @@ diff --git a/src/gestures.rs b/src/gestures.rs
 diff --git a/src/interactive.rs b/src/interactive.rs
 --- a/src/interactive.rs
 +++ b/src/interactive.rs
-@@ -134,6 +134,10 @@ pub struct TouchEvent {
+@@ -134,6 +134,10 @@
      pub predicted_position: Option<Point<Pixels>>,
      /// Normalized touch force in `0.0..=1.0`, if the hardware reports it.
      pub force: Option<f32>,
@@ -1405,10 +1735,12 @@ diff --git a/src/scene.rs b/src/scene.rs
  // todo("windows"): remove
  #![cfg_attr(windows, allow(dead_code))]
  
-@@ -72,6 +73,15 @@ impl Scene {
-         self.paint_operations.len()
-     }
+@@ -70,6 +71,15 @@
  
+     pub fn len(&self) -> usize {
+         self.paint_operations.len()
++    }
++
 +    /// The primitives of a range of paint operations, in paint order.
 +    pub fn primitives(&self, range: Range<usize>) -> impl Iterator<Item = &Primitive> {
 +        let operations = self.paint_operations.get(range).unwrap_or_default();
@@ -1416,11 +1748,9 @@ diff --git a/src/scene.rs b/src/scene.rs
 +            PaintOperation::Primitive(primitive) => Some(primitive),
 +            PaintOperation::StartLayer(_) | PaintOperation::EndLayer => None,
 +        })
-+    }
-+
+     }
+ 
      pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
-         let order = self.primitive_bounds.insert(bounds);
-         self.layer_stack.push(order);
 diff --git a/src/tab_stop.rs b/src/tab_stop.rs
 --- a/src/tab_stop.rs
 +++ b/src/tab_stop.rs
@@ -1429,10 +1759,12 @@ diff --git a/src/tab_stop.rs b/src/tab_stop.rs
  use std::fmt::Debug;
  
  use ::sum_tree::SumTree;
-@@ -182,6 +183,17 @@ impl TabStopMap {
-         cursor.item()
-     }
+@@ -180,6 +181,17 @@
+         }
  
+         cursor.item()
++    }
++
 +    /// Every handle in the map in order.
 +    pub(crate) fn handles(&self) -> Vec<FocusHandle> {
 +        self.order
@@ -1442,11 +1774,9 @@ diff --git a/src/tab_stop.rs b/src/tab_stop.rs
 +                (self.by_id.get(&handle.id) == Some(node)).then_some(handle)
 +            })
 +            .collect()
-+    }
-+
+     }
+ 
      pub fn replay(&mut self, nodes: &[TabStopOperation]) {
-         for node in nodes {
-             match node {
 diff --git a/src/taffy.rs b/src/taffy.rs
 --- a/src/taffy.rs
 +++ b/src/taffy.rs
@@ -1462,7 +1792,7 @@ diff --git a/src/taffy.rs b/src/taffy.rs
      },
  };
  use collections::{FxHashMap, FxHashSet};
-@@ -295,9 +295,9 @@ impl TaffyLayoutEngine {
+@@ -295,9 +295,9 @@
      // by `scale_factor`, so that snapping targets physical pixels. Bounds
      // are divided by `scale_factor` before being returned to GPUI.
      //
@@ -1475,7 +1805,7 @@ diff --git a/src/taffy.rs b/src/taffy.rs
      //
      // Pixel snapping is done in two phases:
      //
-@@ -380,8 +380,8 @@ impl TaffyLayoutEngine {
+@@ -380,8 +380,8 @@
  
          let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
          let snapped_bounds = Bounds::from_corners(
@@ -1494,7 +1824,7 @@ diff --git a/src/text_system.rs b/src/text_system.rs
  mod font_fallbacks;
  mod font_features;
  mod line;
-@@ -236,6 +237,7 @@ pub struct TextSystem {
+@@ -236,6 +237,7 @@
      wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
      fallback_font_stack: SmallVec<[Font; 2]>,
      font_generation: Arc<AtomicUsize>,
@@ -1502,7 +1832,7 @@ diff --git a/src/text_system.rs b/src/text_system.rs
      missing_glyph_reporter: Arc<MissingGlyphReporter>,
      missing_glyph_receiver: Mutex<Option<MissingGlyphReceiver>>,
  }
-@@ -272,6 +274,7 @@ impl TextSystem {
+@@ -272,6 +274,7 @@
                  font("Arial"), // macOS, Windows
              ],
              font_generation: Arc::default(),
@@ -1510,7 +1840,7 @@ diff --git a/src/text_system.rs b/src/text_system.rs
              missing_glyph_reporter: Arc::new(MissingGlyphReporter {
                  generation: missing_glyph_generation.clone(),
                  sender,
-@@ -288,18 +291,28 @@ impl TextSystem {
+@@ -288,18 +291,28 @@
      ///
      /// Includes fonts registered with [`Self::add_fonts`].
      pub fn all_font_names(&self) -> Vec<String> {
@@ -1548,7 +1878,7 @@ diff --git a/src/util.rs b/src/util.rs
  use crate::{BackgroundExecutor, Task};
  use std::{
      future::Future,
-@@ -131,14 +132,21 @@ pub(crate) fn round_half_toward_zero(value: f32) -> f32 {
+@@ -131,14 +132,21 @@
      (value.abs() - 0.5).ceil().copysign(value)
  }
  
@@ -1559,21 +1889,21 @@ diff --git a/src/util.rs b/src/util.rs
 -    (value.abs() - 0.5).ceil().copysign(value)
 +pub(crate) fn round_half_up(value: f32) -> f32 {
 +    (value + 0.5).floor()
-+}
-+
-+#[inline]
-+pub(crate) fn round_half_up_f64(value: f64) -> f64 {
-+    (value + 0.5).floor()
  }
  
  #[inline]
++pub(crate) fn round_half_up_f64(value: f64) -> f64 {
++    (value + 0.5).floor()
++}
++
++#[inline]
  pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
 -    round_half_toward_zero(logical * scale_factor)
 +    round_half_up(logical * scale_factor)
  }
  
  #[inline]
-@@ -146,7 +154,7 @@ pub(crate) fn round_stroke_to_device_pixel(logical: f32, scale_factor: f32) -> f
+@@ -146,7 +154,7 @@
      if logical == 0.0 {
          0.0
      } else {
@@ -1582,7 +1912,7 @@ diff --git a/src/util.rs b/src/util.rs
      }
  }
  
-@@ -190,14 +198,15 @@ mod tests {
+@@ -190,14 +198,15 @@
  
      #[test]
      fn test_device_pixel_helpers() {
@@ -1601,7 +1931,7 @@ diff --git a/src/util.rs b/src/util.rs
          assert_eq!(round_stroke_to_device_pixel(0.0, 1.0), 0.0);
          assert_eq!(round_stroke_to_device_pixel(0.4, 1.0), 1.0);
          assert_eq!(round_stroke_to_device_pixel(0.5, 1.0), 1.0);
-@@ -217,12 +226,14 @@ mod tests {
+@@ -217,12 +226,14 @@
      }
  
      #[test]
@@ -1630,7 +1960,7 @@ diff --git a/src/window.rs b/src/window.rs
  #[cfg(feature = "profiler")]
  use crate::DebugFrameOverlayMode;
  #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -77,7 +78,7 @@ use self::a11y::A11y;
+@@ -77,7 +78,7 @@
  use self::a11y::ROOT_NODE_ID;
  use crate::util::{
      atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
@@ -1639,7 +1969,7 @@ diff --git a/src/window.rs b/src/window.rs
  };
  pub use prompts::*;
  
-@@ -1061,6 +1062,7 @@ pub(crate) struct Frame {
+@@ -1061,6 +1062,7 @@
      #[cfg(any(feature = "inspector", debug_assertions))]
      pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
      pub(crate) tab_stops: TabStopMap,
@@ -1647,7 +1977,7 @@ diff --git a/src/window.rs b/src/window.rs
  }
  
  #[derive(Clone, Default)]
-@@ -1120,6 +1122,7 @@ impl Frame {
+@@ -1120,6 +1122,7 @@
              #[cfg(any(feature = "inspector", debug_assertions))]
              inspector_hitboxes: FxHashMap::default(),
              tab_stops: TabStopMap::default(),
@@ -1655,7 +1985,7 @@ diff --git a/src/window.rs b/src/window.rs
          }
      }
  
-@@ -1136,6 +1139,7 @@ impl Frame {
+@@ -1136,6 +1139,7 @@
          self.window_control_hitboxes.clear();
          self.deferred_draws.clear();
          self.tab_stops.clear();
@@ -1663,10 +1993,12 @@ diff --git a/src/window.rs b/src/window.rs
          self.focus = None;
  
          #[cfg(any(test, feature = "test-support"))]
-@@ -1216,6 +1220,63 @@ enum InputModality {
+@@ -1214,6 +1218,63 @@
+     Mouse,
+     Keyboard,
      Touch,
- }
- 
++}
++
 +/// What Blink's `:focus-visible` depends on besides the focus itself.
 +#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 +struct FocusVisibility {
@@ -1722,12 +2054,10 @@ diff --git a/src/window.rs b/src/window.rs
 +    fn visible(&self) -> bool {
 +        self.had_keyboard_event || !self.last_focus_from_mouse
 +    }
-+}
-+
+ }
+ 
  /// Holds the state for a specific window.
- pub struct Window {
-     pub(crate) handle: AnyWindowHandle,
-@@ -1283,6 +1344,8 @@ pub struct Window {
+@@ -1283,6 +1344,8 @@
      #[cfg(feature = "profiler")]
      pub(crate) window_profiler: profiler::WindowProfiler,
      last_input_modality: InputModality,
@@ -1736,7 +2066,7 @@ diff --git a/src/window.rs b/src/window.rs
      touch_gestures: TouchGestureRecognizer,
      touch_prediction_enabled: bool,
      long_press_timer: Option<Task<()>>,
-@@ -2403,6 +2466,8 @@ impl Window {
+@@ -2403,6 +2466,8 @@
              #[cfg(feature = "profiler")]
              window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
              last_input_modality: InputModality::Mouse,
@@ -1745,7 +2075,7 @@ diff --git a/src/window.rs b/src/window.rs
              touch_gestures: TouchGestureRecognizer::new(
                  cx.platform
                      .gestures()
-@@ -2624,6 +2689,7 @@ impl Window {
+@@ -2624,6 +2689,7 @@
          }
  
          self.focus = Some(handle.id);
@@ -1753,7 +2083,7 @@ diff --git a/src/window.rs b/src/window.rs
          self.focus_generation = self.focus_generation.wrapping_add(1);
          self.clear_pending_keystrokes(cx);
  
-@@ -2639,6 +2705,7 @@ impl Window {
+@@ -2639,6 +2705,7 @@
          }
  
          if self.focus.is_some() {
@@ -1761,10 +2091,12 @@ diff --git a/src/window.rs b/src/window.rs
              self.focus_generation = self.focus_generation.wrapping_add(1);
          }
          self.focus = None;
-@@ -2673,6 +2740,28 @@ impl Window {
+@@ -2671,6 +2738,28 @@
+         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
+             self.focus(&handle, cx)
          }
-     }
- 
++    }
++
 +    /// The focus handles of the rendered frame in tab order, tab stops or not. Copies of one
 +    /// handle differ in [`FocusHandle::tab_stop`].
 +    pub fn tab_order(&self) -> Vec<FocusHandle> {
@@ -1785,12 +2117,10 @@ diff --git a/src/window.rs b/src/window.rs
 +    /// What the frame being drawn has painted so far.
 +    pub fn painted_scene(&self) -> &Scene {
 +        &self.next_frame.scene
-+    }
-+
+     }
+ 
      /// Accessor for the text system.
-     pub fn text_system(&self) -> &Rc<WindowTextSystem> {
-         &self.text_system
-@@ -2927,6 +3016,16 @@ impl Window {
+@@ -2927,6 +3016,16 @@
          self.invalidator.wake_platform();
      }
  
@@ -1807,7 +2137,7 @@ diff --git a/src/window.rs b/src/window.rs
      /// Schedule a frame to be drawn on the next animation frame.
      ///
      /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
-@@ -3414,7 +3513,7 @@ impl Window {
+@@ -3414,7 +3513,7 @@
      #[inline]
      pub fn pixel_snap_f64(&self, value: f64) -> f64 {
          let scale_factor = f64::from(self.scale_factor());
@@ -1816,7 +2146,7 @@ diff --git a/src/window.rs b/src/window.rs
      }
  
      /// Snaps a bounds' origin and size to the nearest device pixel.
-@@ -3644,6 +3743,18 @@ impl Window {
+@@ -3644,6 +3743,18 @@
          self.last_input_modality == InputModality::Keyboard
      }
  
@@ -1835,7 +2165,7 @@ diff --git a/src/window.rs b/src/window.rs
      /// Returns whether the last input event came from a touch screen.
      pub fn last_input_was_touch(&self) -> bool {
          self.last_input_modality == InputModality::Touch
-@@ -4458,7 +4569,8 @@ impl Window {
+@@ -4458,7 +4569,8 @@
          result
      }
  
@@ -1845,7 +2175,7 @@ diff --git a/src/window.rs b/src/window.rs
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -4551,7 +4663,7 @@ impl Window {
+@@ -4551,7 +4663,7 @@
      /// Obtain the current element opacity. This method should only be called during the
      /// prepaint phase of element drawing.
      #[inline]
@@ -1854,7 +2184,7 @@ diff --git a/src/window.rs b/src/window.rs
          self.invalidator.debug_assert_paint_or_prepaint();
          self.element_opacity
      }
-@@ -5877,9 +5989,33 @@ impl Window {
+@@ -5877,9 +5989,33 @@
              PlatformInput::Touch(_) => InputModality::Touch,
              _ => self.last_input_modality,
          };
@@ -1889,7 +2219,7 @@ diff --git a/src/window.rs b/src/window.rs
  
          // Handlers may set this to false by calling `stop_propagation`.
          cx.propagate_event = true;
-@@ -6008,6 +6144,7 @@ impl Window {
+@@ -6008,6 +6144,7 @@
          } else if let Some(touch_event) = event.touch_event() {
              self.dispatch_touch_event(touch_event, cx);
          }
@@ -1897,7 +2227,7 @@ diff --git a/src/window.rs b/src/window.rs
          if let PlatformInput::LongPress(long_press) = &event {
              match long_press.phase {
                  crate::TouchPhase::Started if !self.default_prevented => {
-@@ -6089,6 +6226,7 @@ impl Window {
+@@ -6089,6 +6226,7 @@
          if !self.touch_prediction_enabled {
              event.predicted_position = None;
          }
@@ -1905,10 +2235,11 @@ diff --git a/src/window.rs b/src/window.rs
          let recognized_gestures = self.touch_gestures.handle_event(&event);
          if event.phase == crate::TouchPhase::Started
              && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
-@@ -6133,6 +6271,15 @@ impl Window {
+@@ -6132,6 +6270,15 @@
+             }
              RecognizedTouchGesture::Tap { down, up } => {
                  self.mouse_position = up.position;
-                 cx.propagate_event = true;
++                cx.propagate_event = true;
 +                self.dispatch_mouse_event(
 +                    &MouseMoveEvent {
 +                        position: up.position,
@@ -1917,11 +2248,10 @@ diff --git a/src/window.rs b/src/window.rs
 +                    },
 +                    cx,
 +                );
-+                cx.propagate_event = true;
+                 cx.propagate_event = true;
                  self.dispatch_mouse_event(&down, cx);
                  cx.propagate_event = true;
-                 self.dispatch_mouse_event(&up, cx);
-@@ -10322,6 +10469,7 @@ mod tests {
+@@ -10322,6 +10469,7 @@
                          position: point(px(x), px(0.)),
                          predicted_position: None,
                          force: None,

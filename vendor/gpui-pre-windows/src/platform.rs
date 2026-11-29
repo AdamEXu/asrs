@@ -529,8 +529,8 @@ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
     OsString::from_wide(&encoded)
 }
 
-/// The feel of Chromium's touch gestures on Windows: `GestureConfigurationAura`'s slop and long
-/// press, and the fling curve of its touchscreen.
+/// The feel of Chromium's touch gestures on Windows: `GestureConfigurationAura`'s slop, long
+/// press, velocity tracker and fling thresholds, and the fling curve of its touchscreen.
 struct WindowsGestures;
 
 impl PlatformGestures for WindowsGestures {
@@ -540,6 +540,10 @@ impl PlatformGestures for WindowsGestures {
             long_press_duration: Duration::from_millis(500),
             scroll_physics: ScrollPhysics::PhysicsBased {
                 pixels_per_inch: touch_pixels_per_inch(),
+            },
+            fling_velocity: FlingVelocity::Chromium {
+                min: 30.,
+                max: 17000.,
             },
             pan_from_slop: true,
             touch_drags_pan: true,

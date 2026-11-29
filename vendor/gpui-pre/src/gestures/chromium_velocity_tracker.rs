@@ -755,12 +755,12 @@ mod tests {
     fn horizon_excludes_movement_over_100ms_old() {
         let mut state = VelocityTrackerState::new(VelocityTrackerStrategy::Lsq2);
         add_one(&mut state, MotionAction::Down, 0, 0, 0., 0.);
-        for step in 1..=60 {
-            let at = step * 5_000;
-            let x = if at <= 200_000 {
+        for step in 1..=30 {
+            let at = step * 10_000;
+            let x = if at <= 150_000 {
                 at as f32 / 1_000.
             } else {
-                400. - (at - 200_000) as f32 / 2_000.
+                150. - (at - 150_000) as f32 / 2_000.
             };
             add_one(&mut state, MotionAction::Move, at, 0, x, 0.);
         }

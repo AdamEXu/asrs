@@ -7,8 +7,8 @@
 //! [`ScrollEvent`](crate::ScrollEvent)s, including post-release
 //! momentum. Long presses and touch drags can be claimed by element listeners.
 
-#[expect(dead_code)]
-pub(crate) mod chromium_velocity_tracker;
+#[cfg_attr(not(test), expect(dead_code))]
+mod chromium_velocity_tracker;
 
 use std::collections::VecDeque;
 use std::mem;
@@ -17,6 +17,9 @@ use std::time::Duration;
 use scheduler::Instant;
 use smallvec::SmallVec;
 
+use self::chromium_velocity_tracker::{
+    MotionAction, MotionEvent, PointerSample, VelocityTrackerState, VelocityTrackerStrategy,
+};
 use crate::{
     Axis, GestureEvent, InputEvent, IsZero, Modifiers, MouseButton, MouseDownEvent, MouseEvent,
     MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, Size,
@@ -124,9 +127,11 @@ pub struct GestureTuning {
     pub long_press_duration: Duration,
     /// How scroll momentum decelerates after a fling.
     pub scroll_physics: ScrollPhysics,
-    /// Minimum release velocity, in pixels per second, required to start
-    /// scroll momentum.
+    /// Minimum release speed, in pixels per second, required to start
+    /// scroll momentum with [`FlingVelocity::Gpui`].
     pub min_fling_velocity: f32,
+    /// How the release velocity of a pan is measured, and when it flings.
+    pub fling_velocity: FlingVelocity,
     /// Whether a pan leaves out the slop it crossed, as Chromium's do, rather
     /// than catching the content up to the finger.
     pub pan_from_slop: bool,
@@ -145,10 +150,31 @@ impl Default for GestureTuning {
             long_press_duration: Duration::from_millis(500),
             scroll_physics: ScrollPhysics::ios(),
             min_fling_velocity: 50.,
+            fling_velocity: FlingVelocity::Gpui,
             pan_from_slop: false,
             touch_drags_pan: false,
         }
     }
+}
+
+/// How a pan's release velocity is measured, and whether it is fast enough
+/// to fling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FlingVelocity {
+    /// A quadratic fit over the last 100ms, ignoring samples before a 40ms
+    /// pause, flinging at [`GestureTuning::min_fling_velocity`] or faster
+    /// and capped at 8000 pixels per second.
+    Gpui,
+    /// Chromium's Aura gesture detector: the `LSQ2_RESTRICTED` velocity
+    /// tracker, each axis clamped to `max`, flinging when either axis is
+    /// faster than `min` (`GestureConfiguration`'s `min_fling_velocity` and
+    /// `max_fling_velocity`).
+    Chromium {
+        /// Pixels per second one axis must exceed.
+        min: f32,
+        /// Pixels per second each axis is clamped to.
+        max: f32,
+    },
 }
 
 /// How free scrolling decelerates after a fling.
@@ -715,7 +741,7 @@ struct ActiveTouch {
     /// Retained across stationary samples so prediction corrections cannot
     /// reverse a pan when integer browser coordinates repeat.
     last_movement: Point<Pixels>,
-    velocity_tracker: VelocityTracker,
+    velocity: TouchVelocity,
 }
 
 struct CompletedTap {
@@ -803,15 +829,17 @@ impl TouchGestureRecognizer {
                     false
                 };
                 if matches!(self.state, TouchGestureState::Idle) {
-                    let mut velocity_tracker = VelocityTracker::default();
-                    velocity_tracker.push(now, event.position);
                     let touch = ActiveTouch {
                         id: event.id,
                         start_position: event.position,
                         last_position: event.position,
                         emitted_position: event.position,
                         last_movement: Point::default(),
-                        velocity_tracker,
+                        velocity: TouchVelocity::new(
+                            self.tuning.fling_velocity,
+                            now,
+                            event.position,
+                        ),
                     };
                     if caught_fling {
                         // A touch that catches a fling is a drag from the
@@ -844,7 +872,9 @@ impl TouchGestureRecognizer {
                     long_press_offered,
                     touch_drag_offered,
                 } if touch.id == event.id => {
-                    touch.velocity_tracker.push(now, event.position);
+                    touch
+                        .velocity
+                        .push(now, event.position, touch.last_position);
                     touch.last_position = event.position;
                     let accumulated = event.position - touch.start_position;
                     if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
@@ -902,7 +932,9 @@ impl TouchGestureRecognizer {
                     if raw_delta != Point::default() {
                         touch.last_movement = raw_delta;
                     }
-                    touch.velocity_tracker.push(now, event.position);
+                    touch
+                        .velocity
+                        .push(now, event.position, touch.last_position);
                     touch.last_position = event.position;
                     let mut target = event.predicted_position.unwrap_or(event.position);
                     let mut delta = target - touch.emitted_position;
@@ -988,35 +1020,13 @@ impl TouchGestureRecognizer {
                         TouchPhase::Ended,
                     )));
                 }
-                TouchGestureState::Panning { touch, axis } if touch.id == event.id => {
-                    // The release deliberately contributes no velocity
-                    // sample: it usually repeats the last movement's position
-                    // with a later timestamp, which would dilute the
-                    // estimate. But a release long after the last movement
-                    // means the finger had already stopped, so nothing
-                    // flings.
-                    let finger_stopped =
-                        touch
-                            .velocity_tracker
-                            .latest_sample_time()
-                            .is_none_or(|latest| {
-                                now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
-                            });
-                    let mut velocity = if finger_stopped {
-                        Point::default()
-                    } else {
-                        touch.velocity_tracker.velocity()
-                    };
-                    match axis {
-                        Axis::Vertical => velocity.x = 0.,
-                        Axis::Horizontal => velocity.y = 0.,
-                    }
-                    let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
+                TouchGestureState::Panning { mut touch, axis } if touch.id == event.id => {
+                    let fling = touch.velocity.release(now, axis, &self.tuning);
                     let mut release_delta = event.position - touch.emitted_position;
                     lock_delta_to_axis(&mut release_delta, axis);
-                    if speed >= self.tuning.min_fling_velocity {
+                    if let Some(velocity) = fling {
+                        let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
                         let direction = point(velocity.x / speed, velocity.y / speed);
-                        let speed = speed.min(MAX_FLING_VELOCITY);
                         let duration = self.tuning.scroll_physics.fling_duration(speed);
                         let viewport = self.viewport.map(|viewport| {
                             f32::from(viewport.width) * direction.x.abs()
@@ -1256,6 +1266,117 @@ fn scroll_event(
         modifiers: Modifiers::default(),
         touch_phase,
         source: ScrollSource::Touch,
+    }
+}
+
+/// The release velocity of one touch, measured as [`FlingVelocity`] says.
+enum TouchVelocity {
+    Gpui(VelocityTracker),
+    Chromium {
+        tracker: Box<VelocityTrackerState>,
+        origin: Instant,
+        min: f32,
+        max: f32,
+    },
+}
+
+impl TouchVelocity {
+    fn new(kind: FlingVelocity, now: Instant, position: Point<Pixels>) -> Self {
+        match kind {
+            FlingVelocity::Gpui => {
+                let mut tracker = VelocityTracker::default();
+                tracker.push(now, position);
+                Self::Gpui(tracker)
+            }
+            FlingVelocity::Chromium { min, max } => {
+                let mut this = Self::Chromium {
+                    tracker: Box::new(VelocityTrackerState::new(
+                        VelocityTrackerStrategy::Lsq2Restricted,
+                    )),
+                    origin: now,
+                    min,
+                    max,
+                };
+                this.add_chromium(MotionAction::Down, now, position);
+                this
+            }
+        }
+    }
+
+    fn push(&mut self, now: Instant, position: Point<Pixels>, previous: Point<Pixels>) {
+        match self {
+            Self::Gpui(tracker) => tracker.push(now, position),
+            // `MotionEventAura::OnTouch` drops a move that repeats the last position.
+            Self::Chromium { .. } if position == previous => {}
+            Self::Chromium { .. } => self.add_chromium(MotionAction::Move, now, position),
+        }
+    }
+
+    fn add_chromium(&mut self, action: MotionAction, now: Instant, position: Point<Pixels>) {
+        let Self::Chromium {
+            tracker, origin, ..
+        } = self
+        else {
+            return;
+        };
+        let pointers = [PointerSample {
+            id: 0,
+            x: f32::from(position.x),
+            y: f32::from(position.y),
+        }];
+        tracker.add_event(&MotionEvent {
+            action,
+            time: now.saturating_duration_since(*origin),
+            pointers: &pointers,
+        });
+    }
+
+    /// The velocity to fling at as the touch lifts, locked to `axis`, or
+    /// `None` when the release is too slow to fling.
+    fn release(&mut self, now: Instant, axis: Axis, tuning: &GestureTuning) -> Option<Point<f32>> {
+        let lock = |mut velocity: Point<f32>| {
+            match axis {
+                Axis::Vertical => velocity.x = 0.,
+                Axis::Horizontal => velocity.y = 0.,
+            }
+            velocity
+        };
+        match self {
+            Self::Gpui(tracker) => {
+                // The release deliberately contributes no velocity sample:
+                // it usually repeats the last movement's position with a
+                // later timestamp, which would dilute the estimate. But a
+                // release long after the last movement means the finger had
+                // already stopped, so nothing flings.
+                let finger_stopped = tracker
+                    .latest_sample_time()
+                    .is_none_or(|latest| now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP);
+                if finger_stopped {
+                    return None;
+                }
+                let velocity = lock(tracker.velocity());
+                let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
+                if speed < tuning.min_fling_velocity || speed <= 0. {
+                    return None;
+                }
+                let scale = speed.min(MAX_FLING_VELOCITY) / speed;
+                Some(point(velocity.x * scale, velocity.y * scale))
+            }
+            Self::Chromium { min, max, .. } => {
+                let (min, max) = (*min, *max);
+                self.add_chromium(MotionAction::Up, now, Point::default());
+                let Self::Chromium { tracker, .. } = self else {
+                    return None;
+                };
+                tracker.compute_current_velocity(1000, max);
+                let velocity = point(tracker.x_velocity(0), tracker.y_velocity(0));
+                if velocity.x.abs() <= min && velocity.y.abs() <= min {
+                    return None;
+                }
+                let velocity = lock(velocity);
+                (velocity != Point::default()).then_some(velocity)
+            }
+        }
     }
 }
 
@@ -2266,6 +2387,86 @@ mod tests {
             velocity.y
         );
         assert_eq!(velocity.x, 0.);
+    }
+
+    fn chromium_tuning() -> GestureTuning {
+        GestureTuning {
+            scroll_physics: ScrollPhysics::PhysicsBased {
+                pixels_per_inch: 96.,
+            },
+            fling_velocity: FlingVelocity::Chromium {
+                min: 30.,
+                max: 17000.,
+            },
+            ..GestureTuning::default()
+        }
+    }
+
+    fn pan_and_release(
+        tuning: GestureTuning,
+        moves: &[(u64, f32)],
+        release_at: u64,
+    ) -> TouchGestureRecognizer {
+        let mut recognizer = TouchGestureRecognizer::new(tuning);
+        let touch = TouchId(1);
+        let now = Instant::now();
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 500.), now);
+        let mut y = 500.;
+        for &(at, to) in moves {
+            y = to;
+            recognizer.handle_event_at(
+                &touch_event(touch, TouchPhase::Moved, 100., y),
+                now + Duration::from_millis(at),
+            );
+        }
+        recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Ended, 100., y),
+            now + Duration::from_millis(release_at),
+        );
+        recognizer
+    }
+
+    fn momentum_speed(recognizer: &TouchGestureRecognizer) -> Option<f32> {
+        recognizer.momentum.as_ref().map(|momentum| momentum.speed)
+    }
+
+    #[test]
+    fn chromium_flings_at_its_tracker_velocity() {
+        let moves: Vec<_> = (1..=6).map(|i| (i * 16, 500. - i as f32 * 32.)).collect();
+        let speed = momentum_speed(&pan_and_release(chromium_tuning(), &moves, 112))
+            .expect("a flick flings");
+        assert!((speed - 2000.).abs() < 0.5, "{speed}");
+    }
+
+    #[test]
+    fn chromium_waits_80ms_before_a_release_stops_the_fling() {
+        let mut moves: Vec<_> = (1..=6).map(|i| (i * 16, 500. - i as f32 * 32.)).collect();
+        moves.extend((7..=10).map(|i| (i * 16, 308.)));
+        let speed = momentum_speed(&pan_and_release(chromium_tuning(), &moves, 160))
+            .expect("Chromium drops repeated positions and flings from the motion before");
+        assert!((speed - 2000.).abs() < 0.5, "{speed}");
+        assert!(momentum_speed(&pan_and_release(chromium_tuning(), &moves[..6], 176)).is_none());
+    }
+
+    #[test]
+    fn chromium_flings_when_either_axis_exceeds_30_pixels_per_second() {
+        for (velocity, flings) in [(25., false), (35., true)] {
+            let moves: Vec<_> = (1..=50)
+                .map(|i| (i * 10, 500. - velocity * i as f32 / 100.))
+                .collect();
+            let speed = momentum_speed(&pan_and_release(chromium_tuning(), &moves, 510));
+            assert_eq!(speed.is_some(), flings, "{velocity}: {speed:?}");
+            if let Some(speed) = speed {
+                assert!((speed - velocity).abs() < 0.05, "{speed}");
+            }
+        }
+    }
+
+    #[test]
+    fn chromium_never_flings_against_the_pan() {
+        let mut moves: Vec<_> = (1..=8).map(|i| (i * 4, 500. - i as f32 * 10.)).collect();
+        moves.extend([(36, 425.), (40, 430.), (44, 435.)]);
+        assert!(momentum_speed(&pan_and_release(chromium_tuning(), &moves, 48)).is_none());
     }
 
     #[test]
