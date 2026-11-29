@@ -979,8 +979,7 @@ mod tests {
         key(&mut file, 1, "/A", Some("double"));
         value(&mut file, 1, &1f64.to_be_bytes());
         let mut worker = RlogWorker::new(realm(), Box::new(SetClock(1e12)));
-        let (responses, end) =
-            run_request(&mut worker, Request::Start(vec![Some(Arc::from(file))]));
+        let (responses, end) = run_request(&mut worker, Request::Start(vec![Some(file.into())]));
         assert_eq!(end, Ok(()));
         assert!(matches!(responses.first(), Some(Response::Progress(_))));
         assert!(matches!(
@@ -1001,10 +1000,8 @@ mod tests {
         assert_eq!(end, Err(Abort::Threw));
 
         let mut worker = RlogWorker::new(realm(), Box::new(SetClock(1e12)));
-        let (responses, end) = run_request(
-            &mut worker,
-            Request::Start(vec![Some(Arc::from(vec![9, 0]))]),
-        );
+        let (responses, end) =
+            run_request(&mut worker, Request::Start(vec![Some(vec![9, 0].into())]));
         assert_eq!(end, Ok(()));
         assert!(matches!(responses.last(), Some(Response::Failed)));
     }

@@ -2,6 +2,7 @@
 //! schemas and the robot-state fields eagerly, and every other field on `parseField`.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::sync::Arc;
 
 use asrs_js::ops;
@@ -18,7 +19,7 @@ use asrs_log::log::{Log, LogError, LoggableType};
 use asrs_log::realm::JsRealm;
 
 use crate::custom_schemas::{self, SchemaError};
-use crate::worker::{Abort, DecodeWorker, FieldResponse, Request, Response};
+use crate::worker::{Abort, DecodeWorker, FieldResponse, FileData, Request, Response};
 use crate::wpilog::{self, CONTROL_ENTRY, WpilogDecoder, WpilogRecord};
 
 /// A throw inside `start`'s `try`: the indexer's trap or a malformed control record.
@@ -43,9 +44,21 @@ fn js(text: &str) -> JsString {
     JsString::from(text)
 }
 
+/// Where `parseField` reads records from. Upstream keeps the whole file in the worker; a file
+/// main read from disk is read back from its still-open handle instead once `start` is done.
+#[derive(Clone)]
+enum Bytes {
+    Memory(Arc<[u8]>),
+    Disk { file: Arc<File>, len: usize },
+}
+
 pub struct WpilogWorker {
     realm: JsRealm,
-    data: Arc<[u8]>,
+    bytes: Bytes,
+    /// The whole file, read back for a run of queued `parseField` requests and dropped once
+    /// none is waiting: one read beats a read per record when many fields load at once.
+    burst: Option<Vec<u8>>,
+    waiting: usize,
     log: Log,
     entry_ids: HashMap<u32, JsString, KeyState>,
     entry_types: HashMap<JsString, JsString, KeyState>,
@@ -58,7 +71,9 @@ impl WpilogWorker {
     pub fn new(realm: JsRealm) -> Self {
         WpilogWorker {
             realm,
-            data: Arc::from(Vec::new()),
+            bytes: Bytes::Memory(Arc::from(Vec::new())),
+            burst: None,
+            waiting: 0,
             log: Log::new(false),
             entry_ids: HashMap::default(),
             entry_types: HashMap::default(),
@@ -70,15 +85,16 @@ impl WpilogWorker {
 
     fn start(
         &mut self,
-        data: Option<Arc<[u8]>>,
+        data: Option<FileData>,
         post: &mut dyn FnMut(Response),
     ) -> Result<(), Abort> {
         self.clear_time = None;
         let Some(data) = data else {
             return Err(Abort::Threw);
         };
-        self.data = data;
-        if self.index(post).is_err() {
+        let (data, file) = data.into_parts();
+        self.bytes = Bytes::Memory(Arc::clone(&data));
+        if self.index(&data, post).is_err() {
             post(Response::Failed);
             return Ok(());
         }
@@ -121,16 +137,31 @@ impl WpilogWorker {
             log: Box::new(self.log.to_serialized()),
             is_partial: true,
         });
+        if let Some(file) = file {
+            self.bytes = Bytes::Disk {
+                file,
+                len: data.len(),
+            };
+        }
+        self.release_when_parsed();
         Ok(())
     }
 
-    fn index(&mut self, post: &mut dyn FnMut(Response)) -> Result<(), Failed> {
-        let data = Arc::clone(&self.data);
-        let index = wpilog::index(&data).map_err(|_| Failed)?;
+    /// Every record position is consumed once all fields are parsed, so nothing reads the file
+    /// again.
+    fn release_when_parsed(&mut self) {
+        if self.data_record_positions.is_empty() {
+            self.bytes = Bytes::Memory(Arc::from(Vec::new()));
+            self.burst = None;
+        }
+    }
+
+    fn index(&mut self, data: &[u8], post: &mut dyn FnMut(Response)) -> Result<(), Failed> {
+        let index = wpilog::index(data).map_err(|_| Failed)?;
         self.log.update_range_with_timestamp(index.min_timestamp);
         self.log.update_range_with_timestamp(index.max_timestamp);
 
-        let decoder = WpilogDecoder::new(&data);
+        let decoder = WpilogDecoder::new(data);
         let mut last_progress = 0.0;
         for (i, &(entry, position)) in index.records.iter().enumerate() {
             if i.is_multiple_of(4096) && crate::worker::stop_requested() {
@@ -298,6 +329,20 @@ impl WpilogWorker {
         Ok(())
     }
 
+    fn take_burst(&mut self) -> Option<Vec<u8>> {
+        let Bytes::Disk { file, len } = &self.bytes else {
+            return None;
+        };
+        if self.burst.is_none() && self.waiting > 0 {
+            let mut whole = Vec::new();
+            read_at(file, 0, *len, &mut whole);
+            if whole.len() == *len {
+                self.burst = Some(whole);
+            }
+        }
+        self.burst.take()
+    }
+
     /// `key in entryTypes`.
     fn has_entry(&self, key: &JsString) -> bool {
         self.entry_types.contains_key(key) || ops::is_object_prototype_member(key)
@@ -320,16 +365,18 @@ impl WpilogWorker {
         if let Some(positions) = self.data_record_positions.remove(&key) {
             let type_ = self.entry_types[&key].clone();
             let type_name = type_.as_string();
-            let data = Arc::clone(&self.data);
-            let decoder = WpilogDecoder::new(&data);
-            for (i, position) in positions.into_iter().enumerate() {
-                if i.is_multiple_of(4096) && crate::worker::stop_requested() {
-                    return Err(Abort::Threw);
-                }
-                if let Some((record, _)) = decoder.record_at(position as usize) {
-                    caught(self.put_record(&key, &type_, type_name.as_deref(), &record))?;
-                }
-            }
+            let bytes = self.bytes.clone();
+            let burst = self.take_burst();
+            let mut put = |record: &WpilogRecord<'_>| {
+                caught(self.put_record(&key, &type_, type_name.as_deref(), record))
+            };
+            let result = match &burst {
+                Some(whole) => each_in_memory(whole, &positions, &mut put),
+                None => bytes.each(&positions, &mut put),
+            };
+            self.burst = burst;
+            result?;
+            self.release_when_parsed();
         } else if ops::is_object_prototype_member(&key) {
             // `dataRecordPositions[key].forEach` on the inherited member.
             return Err(Abort::Threw);
@@ -375,6 +422,151 @@ impl WpilogWorker {
     }
 }
 
+/// Positions closer than this are read in one go, and a run's read reaches this far past its
+/// last position, which covers most records whole.
+const RUN_GAP: usize = 256;
+const RUN_MAX: usize = 1 << 20;
+/// The longest record header: bitfield, 4-byte entry, 4-byte size, 8-byte timestamp.
+const MAX_HEADER: usize = 17;
+
+impl Bytes {
+    /// Calls `f` with the record `record_at` finds at each position, skipping positions where it
+    /// finds none, in order.
+    fn each(
+        &self,
+        positions: &[u32],
+        f: impl FnMut(&WpilogRecord<'_>) -> Result<(), Abort>,
+    ) -> Result<(), Abort> {
+        match self {
+            Bytes::Memory(data) => each_in_memory(data, positions, f),
+            Bytes::Disk { file, len } => each_on_disk(file, *len, positions, f),
+        }
+    }
+}
+
+fn each_in_memory(
+    data: &[u8],
+    positions: &[u32],
+    mut f: impl FnMut(&WpilogRecord<'_>) -> Result<(), Abort>,
+) -> Result<(), Abort> {
+    let decoder = WpilogDecoder::new(data);
+    for (i, &position) in positions.iter().enumerate() {
+        if i.is_multiple_of(4096) && crate::worker::stop_requested() {
+            return Err(Abort::Threw);
+        }
+        if let Some((record, _)) = decoder.record_at(position as usize) {
+            f(&record)?;
+        }
+    }
+    Ok(())
+}
+
+fn each_on_disk(
+    file: &File,
+    len: usize,
+    positions: &[u32],
+    mut f: impl FnMut(&WpilogRecord<'_>) -> Result<(), Abort>,
+) -> Result<(), Abort> {
+    let mut run = Vec::new();
+    let mut single = Vec::new();
+    let mut i = 0;
+    while i < positions.len() {
+        let start = positions[i] as usize;
+        let mut j = i + 1;
+        while j < positions.len() {
+            let position = positions[j] as usize;
+            let gap = position.checked_sub(positions[j - 1] as usize);
+            if gap.is_none_or(|gap| gap > RUN_GAP) || position - start > RUN_MAX {
+                break;
+            }
+            j += 1;
+        }
+        let end = (positions[j - 1] as usize + RUN_GAP).min(len);
+        read_at(file, start, end.saturating_sub(start), &mut run);
+        for (k, &position) in positions.iter().enumerate().take(j).skip(i) {
+            if k.is_multiple_of(4096) && crate::worker::stop_requested() {
+                return Err(Abort::Threw);
+            }
+            let position = position as usize;
+            let Some(remaining) = len.checked_sub(position) else {
+                continue;
+            };
+            let in_run = run.get(position - start..).unwrap_or_default();
+            let head = if in_run.len() >= MAX_HEADER.min(remaining) {
+                in_run
+            } else {
+                read_at(file, position, MAX_HEADER.min(remaining), &mut single);
+                &single
+            };
+            let Some(size) = record_size(head, remaining) else {
+                continue;
+            };
+            let bytes = if in_run.len() >= size {
+                &in_run[..size]
+            } else {
+                read_at(file, position, size, &mut single);
+                &single
+            };
+            if bytes.len() < size {
+                continue;
+            }
+            if let Some((record, _)) = WpilogDecoder::new(bytes).record_at(0) {
+                f(&record)?;
+            }
+        }
+        i = j;
+    }
+    Ok(())
+}
+
+/// The size [`WpilogDecoder::record_at`] gives the record that starts `head`, where `remaining`
+/// bytes of the file start at the record and `head` holds at least the first
+/// `min(MAX_HEADER, remaining)` of them; `None` where it finds no record.
+fn record_size(head: &[u8], remaining: usize) -> Option<usize> {
+    if remaining < 4 {
+        return None;
+    }
+    let bitfield = *head.first()?;
+    let entry_length = usize::from(bitfield & 0x3) + 1;
+    let size_length = usize::from((bitfield >> 2) & 0x3) + 1;
+    let timestamp_length = usize::from((bitfield >> 4) & 0x7) + 1;
+    let header_length = 1 + entry_length + size_length + timestamp_length;
+    if remaining < header_length {
+        return None;
+    }
+    let size_bytes = head.get(1 + entry_length..1 + entry_length + size_length)?;
+    let size = size_bytes
+        .iter()
+        .rev()
+        .fold(0usize, |size, &byte| (size << 8) | usize::from(byte));
+    (remaining - header_length >= size).then_some(header_length + size)
+}
+
+/// `buf` becomes the `length` bytes of `file` at `offset`, or as many as could be read.
+fn read_at(file: &File, offset: usize, length: usize, buf: &mut Vec<u8>) {
+    buf.resize(length, 0);
+    let mut filled = 0;
+    while filled < length {
+        match read_some(file, &mut buf[filled..], (offset + filled) as u64) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    buf.truncate(filled);
+}
+
+#[cfg(unix)]
+fn read_some(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_some(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+}
+
 impl DecodeWorker for WpilogWorker {
     fn handle(&mut self, request: Request, post: &mut dyn FnMut(Response)) -> Result<(), Abort> {
         match request {
@@ -382,11 +574,21 @@ impl DecodeWorker for WpilogWorker {
             Request::ParseField(key) => self.parse_field(key, false, post),
         }
     }
+
+    fn backlog(&mut self, waiting: usize) {
+        self.waiting = waiting;
+    }
+
+    fn idle(&mut self) {
+        self.waiting = 0;
+        self.burst = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use asrs_js::time::V8MathRandom;
+    use asrs_log::log::SerializedLogField;
 
     use super::*;
     use crate::worker::run_request;
@@ -431,7 +633,7 @@ mod tests {
     }
 
     fn run_start(worker: &mut WpilogWorker, file: Vec<u8>) -> Vec<Response> {
-        let (responses, end) = run_request(worker, Request::Start(vec![Some(Arc::from(file))]));
+        let (responses, end) = run_request(worker, Request::Start(vec![Some(file.into())]));
         assert_eq!(end, Ok(()));
         responses
     }
@@ -467,6 +669,96 @@ mod tests {
             }
             _ => panic!("start ends with an initial message"),
         }
+    }
+
+    fn fields(worker: &mut WpilogWorker, key: &str) -> Vec<(JsString, SerializedLogField)> {
+        let (responses, end) = run_request(worker, Request::ParseField(js(key)));
+        assert_eq!(end, Ok(()));
+        match responses.as_slice() {
+            [Response::Fields(fields)] => fields
+                .iter()
+                .map(|f| (f.key.clone(), f.data.clone()))
+                .collect(),
+            _ => panic!("{key}: expected one fields message"),
+        }
+    }
+
+    fn on_disk(bytes: &[u8]) -> (FileData, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("asrs-wpilog-worker-{}.wpilog", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let mut read = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut read).unwrap();
+        (FileData::from_file(read, file), path)
+    }
+
+    #[test]
+    fn fields_read_back_from_disk_match_the_file_in_memory() {
+        let mut file = header(0);
+        start(&mut file, 1, 0, "Dense", "double");
+        start(&mut file, 2, 0, "Long", "string");
+        start(&mut file, 3, 0, "Sparse", "int64");
+        start(&mut file, 4, 0, "Tail", "raw");
+        for i in 0..3000u64 {
+            record(&mut file, 1, 1_000_000 + i, &(i as f64 * 0.5).to_le_bytes());
+            if i % 7 == 0 {
+                let text = "x".repeat(300 + i as usize % 600);
+                record(&mut file, 2, 1_000_000 + i, text.as_bytes());
+            }
+            if i % 500 == 0 {
+                for _ in 0..40 {
+                    record(&mut file, 1, 1_000_000 + i, &1f64.to_le_bytes());
+                }
+                record(&mut file, 3, 1_000_000 + i, &(i as i64).to_le_bytes());
+            }
+        }
+        record(&mut file, 4, 9_000_000, &[1, 2, 3]);
+        file.extend([0x7f, 4, 0, 0, 0, 200, 0, 0, 0]);
+
+        let keys = ["Dense", "Long", "Sparse", "Tail"];
+        let mut memory = worker();
+        run_start(&mut memory, file.clone());
+        let expected: Vec<_> = keys.iter().map(|k| fields(&mut memory, k)).collect();
+
+        let (data, path) = on_disk(&file);
+        let held = Arc::clone(data.bytes());
+        let mut disk = worker();
+        let (_, end) = run_request(&mut disk, Request::Start(vec![Some(data)]));
+        assert_eq!(end, Ok(()));
+        assert_eq!(Arc::strong_count(&held), 1);
+        let actual: Vec<_> = keys.iter().map(|k| fields(&mut disk, k)).collect();
+        assert_eq!(actual, expected);
+        assert!(matches!(&disk.bytes, Bytes::Memory(data) if data.is_empty()));
+
+        let (data, _) = on_disk(&file);
+        let mut burst = worker();
+        assert_eq!(
+            run_request(&mut burst, Request::Start(vec![Some(data)])).1,
+            Ok(())
+        );
+        let mut actual = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            burst.backlog(keys.len() - 1 - i);
+            actual.push(fields(&mut burst, key));
+            assert_eq!(burst.burst.is_some(), i + 1 < keys.len());
+        }
+        assert_eq!(actual, expected);
+
+        let (data, _) = on_disk(&file);
+        let mut idle = worker();
+        assert_eq!(
+            run_request(&mut idle, Request::Start(vec![Some(data)])).1,
+            Ok(())
+        );
+        idle.backlog(2);
+        fields(&mut idle, "Dense");
+        assert!(idle.burst.is_some());
+        idle.idle();
+        assert!(idle.burst.is_none());
+        assert_eq!(fields(&mut idle, "Long"), expected[1]);
+        drop(idle);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

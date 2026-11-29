@@ -2,8 +2,6 @@
 //! decode workers post for logs whose field names `Object.prototype` defines, and what the export
 //! worker writes for such names and for values of other types than their field's.
 
-use std::sync::Arc;
-
 use asrs_formats::csv::CsvWorker;
 use asrs_formats::export::{ExportError, ExportOptions, Format, Sampling, export};
 use asrs_formats::rlog::RlogWorker;
@@ -124,8 +122,8 @@ fn decode() {
             "roadRunnerWorker" => Box::new(RoadRunnerWorker::new(clock)),
             other => panic!("worker {other}"),
         };
-        let file = Arc::from(bytes(&text(record, "file")));
-        let mut requests = vec![Request::Start(vec![Some(file)])];
+        let file = bytes(&text(record, "file"));
+        let mut requests = vec![Request::Start(vec![Some(file.into())])];
         let keys = array(record, "requests").iter();
         requests.extend(keys.map(|key| Request::ParseField(js_string(key))));
         let mut replies = Vec::new();

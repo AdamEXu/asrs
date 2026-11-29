@@ -2,6 +2,9 @@
 //! `HistoricalDataSource_WorkerResponse`) and the thread each worker runs on.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -10,9 +13,66 @@ use std::thread::JoinHandle;
 use asrs_js::string::JsString;
 use asrs_log::log::{SerializedLog, SerializedLogField};
 
+/// One file main read. `file` is the open file `bytes` were read from, kept only where main read
+/// a file the user chose, so a worker can drop `bytes` and read them back from disk.
+#[derive(Clone)]
+pub struct FileData {
+    bytes: Arc<[u8]>,
+    file: Option<Arc<File>>,
+}
+
+impl FileData {
+    pub fn from_file(bytes: Vec<u8>, file: File) -> Self {
+        FileData {
+            bytes: bytes.into(),
+            file: Some(Arc::new(file)),
+        }
+    }
+
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+
+    pub fn into_parts(self) -> (Arc<[u8]>, Option<Arc<File>>) {
+        (self.bytes, self.file)
+    }
+}
+
+impl Deref for FileData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl From<Arc<[u8]>> for FileData {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        FileData { bytes, file: None }
+    }
+}
+
+impl From<Vec<u8>> for FileData {
+    fn from(bytes: Vec<u8>) -> Self {
+        FileData {
+            bytes: bytes.into(),
+            file: None,
+        }
+    }
+}
+
+impl From<&[u8]> for FileData {
+    fn from(bytes: &[u8]) -> Self {
+        FileData {
+            bytes: bytes.into(),
+            file: None,
+        }
+    }
+}
+
 pub enum Request {
     /// `request.data`: one slot per file main read; `None` is a file that could not be read.
-    Start(Vec<Option<Arc<[u8]>>>),
+    Start(Vec<Option<FileData>>),
     ParseField(JsString),
 }
 
@@ -51,6 +111,13 @@ pub enum Abort {
 /// `handle` is one `onmessage` call. Responses go to `post` in the order upstream posts them.
 pub trait DecodeWorker: Send {
     fn handle(&mut self, request: Request, post: &mut dyn FnMut(Response)) -> Result<(), Abort>;
+
+    /// Before a request on a [`WorkerThread`]: how many more requests are already queued behind
+    /// it.
+    fn backlog(&mut self, _waiting: usize) {}
+
+    /// On a [`WorkerThread`], when no request is waiting.
+    fn idle(&mut self) {}
 }
 
 /// What a decode thread sends back: each posted response, then `Done` when the request's
@@ -111,10 +178,26 @@ impl WorkerThread {
                     }
                 };
                 let mut stuck = false;
-                for request in request_rx {
+                let mut queue = VecDeque::new();
+                loop {
+                    queue.extend(request_rx.try_iter());
+                    let request = match queue.pop_front() {
+                        Some(request) => request,
+                        None => {
+                            if !stuck {
+                                worker.idle();
+                            }
+                            match request_rx.recv() {
+                                Ok(request) => request,
+                                Err(_) => break,
+                            }
+                        }
+                    };
                     if stuck || stop.load(Ordering::Acquire) {
                         continue;
                     }
+                    queue.extend(request_rx.try_iter());
+                    worker.backlog(queue.len());
                     let end = worker.handle(request, &mut |response| {
                         send(WorkerMessage::Response(response));
                     });
@@ -230,5 +313,44 @@ mod tests {
         );
         worker.terminate();
         assert!(worker.recv().is_none());
+    }
+
+    struct Hints {
+        gate: Option<Receiver<()>>,
+        seen: Sender<String>,
+    }
+
+    impl DecodeWorker for Hints {
+        fn handle(&mut self, _: Request, _: &mut dyn FnMut(Response)) -> Result<(), Abort> {
+            if let Some(gate) = self.gate.take() {
+                gate.recv().unwrap();
+            }
+            Ok(())
+        }
+
+        fn backlog(&mut self, waiting: usize) {
+            self.seen.send(format!("backlog {waiting}")).unwrap();
+        }
+
+        fn idle(&mut self) {
+            self.seen.send("idle".to_owned()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_thread_tells_its_worker_how_many_requests_wait_and_when_none_do() {
+        let (open, gate) = channel();
+        let (seen, hints) = channel();
+        let gate = Some(gate);
+        let worker = WorkerThread::spawn("test", Box::new(Hints { gate, seen })).unwrap();
+        assert_eq!(hints.recv().unwrap(), "idle");
+        worker.post(Request::ParseField(JsString::from("a")));
+        assert_eq!(hints.recv().unwrap(), "backlog 0");
+        for key in ["b", "c"] {
+            worker.post(Request::ParseField(JsString::from(key)));
+        }
+        open.send(()).unwrap();
+        let rest: Vec<String> = (0..3).map(|_| hints.recv().unwrap()).collect();
+        assert_eq!(rest, ["backlog 1", "backlog 0", "idle"]);
     }
 }
