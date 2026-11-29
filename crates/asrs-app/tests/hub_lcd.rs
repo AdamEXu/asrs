@@ -4,6 +4,7 @@
 //! on Windows), as upstream's Windows captures read it.
 
 #[path = "support/hub_page.rs"]
+#[allow(dead_code)]
 mod hub_page;
 
 use std::sync::Arc;
@@ -77,6 +78,11 @@ fn console_lcd_runs(scale: f32, lines: usize) -> u64 {
     page.headless
         .context()
         .update(|cx| TextSystem::set_grayscale(cx, id));
+    page.frames(1);
+    let before = page
+        .headless
+        .context()
+        .update(|cx| TextSystem::stats(cx, id).lcd);
     page.model(|model| {
         let mut log = model.page().shared_log().borrow_mut();
         for i in 0..lines {
@@ -92,7 +98,7 @@ fn console_lcd_runs(scale: f32, lines: usize) -> u64 {
         .context()
         .update(|cx| TextSystem::stats(cx, id).lcd);
     page.close();
-    runs
+    runs - before
 }
 
 fn console_header_is_lcd_only_while_the_console_scrolls(scale: f32) {
