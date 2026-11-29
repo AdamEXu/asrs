@@ -649,6 +649,7 @@ impl<H: FrameHost> HubFrame<H> {
                 &view,
                 appearance,
                 blurred,
+                layout.table_height() > rect[3],
                 grid,
                 window,
                 cx,
@@ -728,6 +729,7 @@ impl<H: FrameHost> HubFrame<H> {
         view: &ConsoleView,
         appearance: Appearance,
         blurred: bool,
+        scrolls: bool,
         grid: Grid,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -868,7 +870,7 @@ impl<H: FrameHost> HubFrame<H> {
                 right - EXPORT_RIGHT - BUTTON,
             ));
         }
-        header
+        let header = header
             .child(centered(
                 highlight,
                 "button.highlight-button",
@@ -880,8 +882,8 @@ impl<H: FrameHost> HubFrame<H> {
                     "Filter console log",
                     grid.place(shown.filter_rect()).child(filter),
                 ),
-            ))
-            .into_any_element()
+            ));
+        text::sticky_background(scrolls, header).into_any_element()
     }
 }
 

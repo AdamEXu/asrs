@@ -97,6 +97,11 @@ harness = false
 required-features = ["parity"]
 
 [[test]]
+name = "hub_lcd"
+harness = false
+required-features = ["parity"]
+
+[[test]]
 name = "hub_keys"
 harness = false
 required-features = ["parity"]
