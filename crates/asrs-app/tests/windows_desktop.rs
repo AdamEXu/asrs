@@ -1378,7 +1378,7 @@ app.whenReady().then(() => {
             probe::post_keys(&[key]);
             sleep(cx, 700).await;
             after.push(tip_shown(process, before));
-            probe::post_mouse(MouseAction::Drag, (x + 3.0 * (i + 1) as f64), y);
+            probe::post_mouse(MouseAction::Drag, x + 3.0 * (i + 1) as f64, y);
             sleep(cx, 1500).await;
             after.push(tip_shown(process, before));
         }
