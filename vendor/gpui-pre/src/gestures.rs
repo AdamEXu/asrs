@@ -1,3 +1,4 @@
+// Modified by asrs: see patches/gpui-pre-0.3.12.patch in the asrs repository.
 //! Touch gesture recognition vocabulary.
 //!
 //! GPUI recognizes gestures from raw [`TouchEvent`](crate::TouchEvent)s using
@@ -15,8 +16,8 @@ use smallvec::SmallVec;
 
 use crate::{
     Axis, GestureEvent, InputEvent, IsZero, Modifiers, MouseButton, MouseDownEvent, MouseEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent,
-    TouchId, TouchPhase, point, px, seal::Sealed,
+    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, Size,
+    TouchEvent, TouchId, TouchPhase, point, px, seal::Sealed,
 };
 
 const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
@@ -123,6 +124,13 @@ pub struct GestureTuning {
     /// Minimum release velocity, in pixels per second, required to start
     /// scroll momentum.
     pub min_fling_velocity: f32,
+    /// Whether a pan leaves out the slop it crossed, as Chromium's do, rather
+    /// than catching the content up to the finger.
+    pub pan_from_slop: bool,
+    /// Whether a claimed touch drag still pans, taps and flings, as a
+    /// Chromium `touchstart` listener that does not cancel the touch leaves
+    /// the page scrolling under it.
+    pub touch_drags_pan: bool,
 }
 
 impl Default for GestureTuning {
@@ -134,6 +142,8 @@ impl Default for GestureTuning {
             long_press_duration: Duration::from_millis(500),
             scroll_physics: ScrollPhysics::ios(),
             min_fling_velocity: 50.,
+            pan_from_slop: false,
+            touch_drags_pan: false,
         }
     }
 }
@@ -164,6 +174,16 @@ pub enum ScrollPhysics {
         /// the fling runs in. Android folds display density into its
         /// deceleration coefficient, so the same finger speed flings
         /// further in pixels on a denser screen.
+        pixels_per_inch: f32,
+    },
+    /// Chromium's `ui::PhysicsBasedFlingCurve`, its touchscreen fling on
+    /// Windows: a fling released at `v` travels `v²/2a`, with `a` a constant
+    /// physical deceleration, but at most three viewports, along a cubic
+    /// Bezier ease-out that starts at `v` and lasts `v / 2300` seconds, at
+    /// most two.
+    PhysicsBased {
+        /// Pixels per physical inch of the touch screen, which scales the
+        /// deceleration.
         pixels_per_inch: f32,
     },
 }
@@ -211,13 +231,20 @@ impl ScrollPhysics {
                 let seconds = (deceleration / (friction_spline::deceleration_rate() - 1.)).exp();
                 Duration::from_secs_f64(seconds)
             }
+            Self::PhysicsBased { .. } => {
+                if speed <= 0. {
+                    return Duration::ZERO;
+                }
+                Duration::from_secs_f64(physics_based::duration(speed))
+            }
         }
     }
 
     /// Distance traveled `elapsed` into a fling released at `speed` pixels
-    /// per second, in pixels along the fling direction. Evaluated in closed
-    /// form so the trajectory is independent of tick timing.
-    fn fling_distance(self, speed: f32, elapsed: Duration) -> f32 {
+    /// per second, in pixels along the fling direction, for a fling whose
+    /// viewport is `viewport` pixels long that way. Evaluated in closed form
+    /// so the trajectory is independent of tick timing.
+    fn fling_distance(self, speed: f32, elapsed: Duration, viewport: Option<f32>) -> f32 {
         let duration = self.fling_duration(speed);
         if duration.is_zero() {
             return 0.;
@@ -242,7 +269,102 @@ impl ScrollPhysics {
                 let progress = elapsed.as_secs_f64() / duration.as_secs_f64();
                 total_distance as f32 * friction_spline::distance_coefficient(progress as f32)
             }
+            Self::PhysicsBased { pixels_per_inch } => {
+                let total = physics_based::distance(speed, pixels_per_inch, viewport);
+                let seconds = duration.as_secs_f64();
+                let progress = elapsed.as_secs_f64() / seconds;
+                (total * physics_based::progress(speed, total, seconds, progress)) as f32
+            }
         }
+    }
+}
+
+/// The constants and curve of Chromium's
+/// `ui/events/gestures/physics_based_fling_curve.cc`.
+mod physics_based {
+    const P1: (f64, f64) = (0.2, 1.0);
+    const P2: (f64, f64) = (0.55, 1.0);
+    const PIXEL_DECELERATION: f64 = 2300.;
+    const MAX_DURATION: f64 = 2.;
+    /// Inches per square millisecond.
+    const PHYSICAL_DECELERATION: f64 = 2.75559e-5;
+    const BOUNDS_MULTIPLIER: f64 = 3.;
+
+    pub(super) fn duration(speed: f32) -> f64 {
+        (f64::from(speed) / PIXEL_DECELERATION).min(MAX_DURATION)
+    }
+
+    pub(super) fn distance(speed: f32, pixels_per_inch: f32, viewport: Option<f32>) -> f64 {
+        let velocity = f64::from(speed) / 1000.;
+        let deceleration = f64::from(pixels_per_inch) * PHYSICAL_DECELERATION;
+        let time = velocity / deceleration;
+        let distance = (velocity - 0.5 * deceleration * time) * time;
+        viewport.map_or(distance, |viewport| {
+            distance.min(f64::from(viewport) * BOUNDS_MULTIPLIER)
+        })
+    }
+
+    /// The share of `distance` covered `progress` of the way through the
+    /// curve's duration.
+    pub(super) fn progress(speed: f32, distance: f64, duration: f64, progress: f64) -> f64 {
+        if progress >= 1. || distance <= 0. {
+            return 1.;
+        }
+        let slope = f64::from(speed) * duration / distance;
+        let (mut x1, mut y1) = P1;
+        if slope * x1 < 1. {
+            y1 = x1 * slope;
+        } else {
+            x1 = y1 / slope;
+        }
+        solve_bezier(x1, y1, progress)
+    }
+
+    /// `gfx::CubicBezier::Solve`: the curve's y where its x is `x`, for
+    /// control points `(x1, y1)` and [`P2`].
+    fn solve_bezier(x1: f64, y1: f64, x: f64) -> f64 {
+        let (x2, y2) = P2;
+        let coefficients = |p1: f64, p2: f64| {
+            let c = 3. * p1;
+            let b = 3. * (p2 - p1) - c;
+            (1. - c - b, b, c)
+        };
+        let (ax, bx, cx) = coefficients(x1, x2);
+        let (ay, by, cy) = coefficients(y1, y2);
+        let sample_x = |t: f64| ((ax * t + bx) * t + cx) * t;
+        let sample_dx = |t: f64| (3. * ax * t + 2. * bx) * t + cx;
+        let sample_y = |t: f64| ((ay * t + by) * t + cy) * t;
+        const EPSILON: f64 = 1e-7;
+        let mut t = x;
+        for _ in 0..8 {
+            let error = sample_x(t) - x;
+            if error.abs() < EPSILON {
+                return sample_y(t);
+            }
+            let slope = sample_dx(t);
+            if slope.abs() < 1e-6 {
+                break;
+            }
+            t -= error / slope;
+        }
+        let (mut low, mut high) = (0., 1.);
+        t = x;
+        while low < high {
+            let found = sample_x(t);
+            if (found - x).abs() < EPSILON {
+                break;
+            }
+            if x > found {
+                low = t;
+            } else {
+                high = t;
+            }
+            t = (high - low) / 2. + low;
+            if high - low < EPSILON {
+                break;
+            }
+        }
+        sample_y(t)
     }
 }
 
@@ -531,6 +653,10 @@ pub(crate) struct TouchGestureRecognizer {
     state: TouchGestureState,
     momentum: Option<Momentum>,
     last_tap: Option<CompletedTap>,
+    viewport: Option<Size<Pixels>>,
+    /// A claimed touch drag that runs beside the touch's own gesture, by
+    /// touch and where it started.
+    drag_beside: Option<(TouchId, Point<Pixels>)>,
 }
 
 /// A semantic event recognized from raw touches, ready to dispatch through
@@ -609,6 +735,8 @@ struct Momentum {
     speed: f32,
     started_at: Instant,
     duration: Duration,
+    /// The viewport's length along `direction`, in pixels.
+    viewport: Option<f32>,
     /// Distance already emitted along `direction`, in pixels.
     emitted_distance: f32,
 }
@@ -620,14 +748,24 @@ impl TouchGestureRecognizer {
             state: TouchGestureState::Idle,
             momentum: None,
             last_tap: None,
+            viewport: None,
+            drag_beside: None,
         }
+    }
+
+    /// The size of the window flings run in, which bounds how far some
+    /// [`ScrollPhysics`] coast.
+    pub(crate) fn set_viewport(&mut self, viewport: Size<Pixels>) {
+        self.viewport = Some(viewport);
     }
 
     pub(crate) fn handle_event(
         &mut self,
         event: &TouchEvent,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
-        self.handle_event_at(event, Instant::now())
+        let now = Instant::now();
+        let sampled = event.age.and_then(|age| now.checked_sub(age));
+        self.handle_event_at(event, sampled.unwrap_or(now))
     }
 
     fn handle_event_at(
@@ -636,6 +774,19 @@ impl TouchGestureRecognizer {
         now: Instant,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
         let mut recognized = SmallVec::new();
+        if let Some((id, start_position)) = self.drag_beside
+            && id == event.id
+            && event.phase != TouchPhase::Started
+        {
+            if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                self.drag_beside = None;
+            }
+            recognized.push(RecognizedTouchGesture::TouchDrag(TouchDragEvent {
+                phase: event.phase,
+                start_position,
+                position: event.position,
+            }));
+        }
         match event.phase {
             TouchPhase::Started => {
                 let caught_fling = if let Some(momentum) = self.momentum.take() {
@@ -699,13 +850,19 @@ impl TouchGestureRecognizer {
                         // of losing the slop distance.
                         let mut target = event.predicted_position.unwrap_or(event.position);
                         let axis = dominant_axis(accumulated);
-                        let mut delta = target - touch.start_position;
+                        let mut origin = touch.start_position;
+                        if self.tuning.pan_from_slop {
+                            let slop = (f64::from(self.tuning.touch_slop) / accumulated.magnitude())
+                                as f32;
+                            origin = origin + point(accumulated.x * slop, accumulated.y * slop);
+                        }
+                        let mut delta = target - origin;
                         lock_delta_to_axis(&mut delta, axis);
                         touch.last_movement = accumulated;
                         lock_delta_to_axis(&mut touch.last_movement, axis);
                         if movements_oppose(delta, touch.last_movement) {
                             target = event.position;
-                            delta = accumulated;
+                            delta = event.position - origin;
                             lock_delta_to_axis(&mut delta, axis);
                         }
                         touch.emitted_position = target;
@@ -858,9 +1015,15 @@ impl TouchGestureRecognizer {
                         let direction = point(velocity.x / speed, velocity.y / speed);
                         let speed = speed.min(MAX_FLING_VELOCITY);
                         let duration = self.tuning.scroll_physics.fling_duration(speed);
+                        let viewport = self.viewport.map(|viewport| {
+                            f32::from(viewport.width) * direction.x.abs()
+                                + f32::from(viewport.height) * direction.y.abs()
+                        });
                         if !duration.is_zero() {
-                            let total_distance =
-                                self.tuning.scroll_physics.fling_distance(speed, duration);
+                            let total_distance = self
+                                .tuning
+                                .scroll_physics
+                                .fling_distance(speed, duration, viewport);
                             // Prediction may have left the content ahead of
                             // the raw release position. Emitting that
                             // correction here would visibly snap the content
@@ -883,6 +1046,7 @@ impl TouchGestureRecognizer {
                                 speed,
                                 started_at: now,
                                 duration,
+                                viewport,
                                 emitted_distance,
                             });
                         }
@@ -1012,6 +1176,17 @@ impl TouchGestureRecognizer {
         if !claimed {
             return;
         }
+        if self.tuning.touch_drags_pan {
+            if let TouchGestureState::Pending {
+                touch,
+                touch_drag_offered: true,
+                ..
+            } = &self.state
+            {
+                self.drag_beside = Some((touch.id, touch.start_position));
+            }
+            return;
+        }
         let state = mem::replace(&mut self.state, TouchGestureState::Idle);
         self.state = match state {
             TouchGestureState::Pending {
@@ -1037,10 +1212,10 @@ impl TouchGestureRecognizer {
     fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
         let momentum = self.momentum.as_mut()?;
         let elapsed = now.duration_since(momentum.started_at);
-        let distance = self
-            .tuning
-            .scroll_physics
-            .fling_distance(momentum.speed, elapsed);
+        let distance =
+            self.tuning
+                .scroll_physics
+                .fling_distance(momentum.speed, elapsed, momentum.viewport);
         // Prediction overshoot can start momentum ahead of its curve. Hold
         // that position until the curve catches up instead of stepping back.
         let step = (distance - momentum.emitted_distance).max(0.);
@@ -1987,21 +2162,25 @@ mod tests {
 
     #[test]
     fn fling_curves_are_sane_for_both_physics() {
-        for physics in [ScrollPhysics::ios(), ScrollPhysics::android()] {
+        let chromium = ScrollPhysics::PhysicsBased {
+            pixels_per_inch: 96.,
+        };
+        for physics in [ScrollPhysics::ios(), ScrollPhysics::android(), chromium] {
             let slow = physics.fling_duration(500.);
             let fast = physics.fling_duration(4000.);
             assert!(slow > Duration::ZERO, "{physics:?}");
             assert!(fast > slow, "faster flings must coast longer: {physics:?}");
 
-            let halfway = physics.fling_distance(4000., fast / 2);
-            let total = physics.fling_distance(4000., fast);
+            let halfway = physics.fling_distance(4000., fast / 2, None);
+            let total = physics.fling_distance(4000., fast, None);
             assert!(halfway > 0. && halfway < total, "{physics:?}");
             assert!(
-                physics.fling_distance(4000., fast * 2) == total,
+                physics.fling_distance(4000., fast * 2, None) == total,
                 "distance must not grow past the fling duration: {physics:?}"
             );
             assert!(
-                physics.fling_distance(4000., fast) > physics.fling_distance(500., slow),
+                physics.fling_distance(4000., fast, None)
+                    > physics.fling_distance(500., slow, None),
                 "faster flings must travel further: {physics:?}"
             );
         }
@@ -2326,6 +2505,7 @@ mod tests {
             position: point(px(x), px(y)),
             predicted_position: None,
             force: None,
+            age: None,
         }
     }
 }
