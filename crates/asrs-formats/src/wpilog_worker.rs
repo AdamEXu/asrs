@@ -55,6 +55,10 @@ enum Bytes {
 pub struct WpilogWorker {
     realm: JsRealm,
     bytes: Bytes,
+    /// The whole file, read back for a run of queued `parseField` requests and dropped once
+    /// none is waiting: one read beats a read per record when many fields load at once.
+    burst: Option<Vec<u8>>,
+    waiting: usize,
     log: Log,
     entry_ids: HashMap<u32, JsString, KeyState>,
     entry_types: HashMap<JsString, JsString, KeyState>,
@@ -68,6 +72,8 @@ impl WpilogWorker {
         WpilogWorker {
             realm,
             bytes: Bytes::Memory(Arc::from(Vec::new())),
+            burst: None,
+            waiting: 0,
             log: Log::new(false),
             entry_ids: HashMap::default(),
             entry_types: HashMap::default(),
@@ -146,6 +152,7 @@ impl WpilogWorker {
     fn release_when_parsed(&mut self) {
         if self.data_record_positions.is_empty() {
             self.bytes = Bytes::Memory(Arc::from(Vec::new()));
+            self.burst = None;
         }
     }
 
@@ -322,6 +329,20 @@ impl WpilogWorker {
         Ok(())
     }
 
+    fn take_burst(&mut self) -> Option<Vec<u8>> {
+        let Bytes::Disk { file, len } = &self.bytes else {
+            return None;
+        };
+        if self.burst.is_none() && self.waiting > 0 {
+            let mut whole = Vec::new();
+            read_at(file, 0, *len, &mut whole);
+            if whole.len() == *len {
+                self.burst = Some(whole);
+            }
+        }
+        self.burst.take()
+    }
+
     /// `key in entryTypes`.
     fn has_entry(&self, key: &JsString) -> bool {
         self.entry_types.contains_key(key) || ops::is_object_prototype_member(key)
@@ -345,9 +366,16 @@ impl WpilogWorker {
             let type_ = self.entry_types[&key].clone();
             let type_name = type_.as_string();
             let bytes = self.bytes.clone();
-            bytes.each(&positions, |record| {
+            let burst = self.take_burst();
+            let mut put = |record: &WpilogRecord<'_>| {
                 caught(self.put_record(&key, &type_, type_name.as_deref(), record))
-            })?;
+            };
+            let result = match &burst {
+                Some(whole) => each_in_memory(whole, &positions, &mut put),
+                None => bytes.each(&positions, &mut put),
+            };
+            self.burst = burst;
+            result?;
             self.release_when_parsed();
         } else if ops::is_object_prototype_member(&key) {
             // `dataRecordPositions[key].forEach` on the inherited member.
@@ -407,24 +435,30 @@ impl Bytes {
     fn each(
         &self,
         positions: &[u32],
-        mut f: impl FnMut(&WpilogRecord<'_>) -> Result<(), Abort>,
+        f: impl FnMut(&WpilogRecord<'_>) -> Result<(), Abort>,
     ) -> Result<(), Abort> {
         match self {
-            Bytes::Memory(data) => {
-                let decoder = WpilogDecoder::new(data);
-                for (i, &position) in positions.iter().enumerate() {
-                    if i.is_multiple_of(4096) && crate::worker::stop_requested() {
-                        return Err(Abort::Threw);
-                    }
-                    if let Some((record, _)) = decoder.record_at(position as usize) {
-                        f(&record)?;
-                    }
-                }
-                Ok(())
-            }
+            Bytes::Memory(data) => each_in_memory(data, positions, f),
             Bytes::Disk { file, len } => each_on_disk(file, *len, positions, f),
         }
     }
+}
+
+fn each_in_memory(
+    data: &[u8],
+    positions: &[u32],
+    mut f: impl FnMut(&WpilogRecord<'_>) -> Result<(), Abort>,
+) -> Result<(), Abort> {
+    let decoder = WpilogDecoder::new(data);
+    for (i, &position) in positions.iter().enumerate() {
+        if i.is_multiple_of(4096) && crate::worker::stop_requested() {
+            return Err(Abort::Threw);
+        }
+        if let Some((record, _)) = decoder.record_at(position as usize) {
+            f(&record)?;
+        }
+    }
+    Ok(())
 }
 
 fn each_on_disk(
@@ -539,6 +573,15 @@ impl DecodeWorker for WpilogWorker {
             Request::Start(files) => self.start(files.into_iter().next().flatten(), post),
             Request::ParseField(key) => self.parse_field(key, false, post),
         }
+    }
+
+    fn backlog(&mut self, waiting: usize) {
+        self.waiting = waiting;
+    }
+
+    fn idle(&mut self) {
+        self.waiting = 0;
+        self.burst = None;
     }
 }
 
@@ -685,9 +728,36 @@ mod tests {
         assert_eq!(end, Ok(()));
         assert_eq!(Arc::strong_count(&held), 1);
         let actual: Vec<_> = keys.iter().map(|k| fields(&mut disk, k)).collect();
-        std::fs::remove_file(path).unwrap();
         assert_eq!(actual, expected);
         assert!(matches!(&disk.bytes, Bytes::Memory(data) if data.is_empty()));
+
+        let (data, _) = on_disk(&file);
+        let mut burst = worker();
+        assert_eq!(
+            run_request(&mut burst, Request::Start(vec![Some(data)])).1,
+            Ok(())
+        );
+        let mut actual = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            burst.backlog(keys.len() - 1 - i);
+            actual.push(fields(&mut burst, key));
+            assert_eq!(burst.burst.is_some(), i + 1 < keys.len());
+        }
+        assert_eq!(actual, expected);
+
+        let (data, _) = on_disk(&file);
+        let mut idle = worker();
+        assert_eq!(
+            run_request(&mut idle, Request::Start(vec![Some(data)])).1,
+            Ok(())
+        );
+        idle.backlog(2);
+        fields(&mut idle, "Dense");
+        assert!(idle.burst.is_some());
+        idle.idle();
+        assert!(idle.burst.is_none());
+        assert_eq!(fields(&mut idle, "Long"), expected[1]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
