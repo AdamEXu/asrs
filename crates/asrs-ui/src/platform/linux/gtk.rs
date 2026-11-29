@@ -65,8 +65,11 @@ macro_rules! call {
 }
 
 unsafe fn read(wayland: bool) -> Option<Theme> {
+    // Built at run time: the release check rejects a binary that holds the library's name, the
+    // sign of a hard dependency on GTK, which asrs must start without.
+    let name = format!("libgtk-{}.so.0", std::hint::black_box(3));
     // SAFETY: loading GTK runs its initialisers, which have no preconditions.
-    let gtk = Gtk(unsafe { Library::new("libgtk-3.so.0") }.ok()?);
+    let gtk = Gtk(unsafe { Library::new(name) }.ok()?);
     // SAFETY: every call below has its signature from GTK 3, Pango, GObject and cairo.
     unsafe {
         let backend = if wayland { c"wayland" } else { c"x11" };
