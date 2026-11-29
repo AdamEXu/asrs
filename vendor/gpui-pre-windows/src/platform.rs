@@ -1,3 +1,4 @@
+// Modified by asrs: see patches/gpui-pre-windows-0.3.12.patch in the asrs repository.
 use std::{
     cell::{Cell, RefCell},
     ffi::{OsStr, OsString},
@@ -8,6 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow};
@@ -31,7 +33,15 @@ use windows::{
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
         },
-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::{POINTER_DEVICE_INFO, POINTER_DEVICE_TYPE_TOUCH},
+            Input::{
+                KeyboardAndMouse::*,
+                Pointer::{GetPointerDeviceRects, GetPointerDevices},
+            },
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -519,6 +529,53 @@ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
     OsString::from_wide(&encoded)
 }
 
+/// The feel of Chromium's touch gestures on Windows: `GestureConfigurationAura`'s slop and long
+/// press, and the fling curve of its touchscreen.
+struct WindowsGestures;
+
+impl PlatformGestures for WindowsGestures {
+    fn tuning(&self) -> GestureTuning {
+        GestureTuning {
+            touch_slop: px(15.),
+            long_press_duration: Duration::from_millis(500),
+            scroll_physics: ScrollPhysics::PhysicsBased {
+                pixels_per_inch: touch_pixels_per_inch(),
+            },
+            pan_from_slop: true,
+            touch_drags_pan: true,
+            ..GestureTuning::default()
+        }
+    }
+}
+
+/// Chromium's `ScreenWin::GetPixelsPerInch` for the primary monitor: the density of the touch
+/// screen on it, or 96 without one.
+fn touch_pixels_per_inch() -> f32 {
+    const HIMETRIC_PER_INCH: f32 = 2540.;
+    let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let mut count = 0;
+    if unsafe { GetPointerDevices(&mut count, None) }.is_err() || count == 0 {
+        return 96.;
+    }
+    let mut devices = vec![POINTER_DEVICE_INFO::default(); count as usize];
+    if unsafe { GetPointerDevices(&mut count, Some(devices.as_mut_ptr())) }.is_err() {
+        return 96.;
+    }
+    devices.truncate(count as usize);
+    devices
+        .iter()
+        .filter(|device| {
+            device.pointerDeviceType == POINTER_DEVICE_TYPE_TOUCH && device.monitor == monitor
+        })
+        .find_map(|device| {
+            let (mut himetric, mut display) = (RECT::default(), RECT::default());
+            unsafe { GetPointerDeviceRects(device.device, &mut himetric, &mut display) }.ok()?;
+            let inches = (himetric.bottom - himetric.top) as f32 / HIMETRIC_PER_INCH;
+            (inches > 0.).then(|| (display.bottom - display.top) as f32 / inches)
+        })
+        .unwrap_or(96.)
+}
+
 impl Platform for WindowsPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
@@ -537,6 +594,10 @@ impl Platform for WindowsPlatform {
 
     fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
         self.text_system.clone()
+    }
+
+    fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
+        Some(Rc::new(WindowsGestures))
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {

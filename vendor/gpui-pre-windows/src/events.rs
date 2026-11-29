@@ -1,4 +1,5 @@
-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
+// Modified by asrs: see patches/gpui-pre-windows-0.3.12.patch in the asrs repository.
+use std::{cell::Cell, rc::Rc, sync::atomic::Ordering, time::Duration};
 
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -6,11 +7,15 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::SystemServices::*,
+        System::{
+            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+            SystemInformation::GetTickCount,
+            SystemServices::*,
+        },
         UI::{
             Controls::*,
             HiDpi::*,
-            Input::{Ime::*, KeyboardAndMouse::*},
+            Input::{Ime::*, KeyboardAndMouse::*, Pointer::*},
             WindowsAndMessaging::*,
         },
     },
@@ -155,6 +160,9 @@ impl WindowsWindowInner {
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+                self.handle_pointer_msg(handle, msg, wparam)
+            }
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_CURSOR_STYLE_CHANGED
@@ -1344,6 +1352,63 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    /// Touches and pen contacts as raw touches, for the gesture recognizer. Answering the message
+    /// keeps the system from promoting the pointer to a mouse. A move replays the samples the
+    /// system coalesced into it while the window was busy, so gestures see the whole stroke.
+    fn handle_pointer_msg(&self, handle: HWND, msg: u32, wparam: WPARAM) -> Option<isize> {
+        let pointer_id = wparam.loword() as u32;
+        let mut pointer_type = POINTER_INPUT_TYPE::default();
+        let typed = unsafe { GetPointerType(pointer_id, &mut pointer_type) }.is_ok();
+        let contact = typed && (pointer_type == PT_TOUCH || pointer_type == PT_PEN);
+        if !contact && (typed || msg != WM_POINTERCAPTURECHANGED) {
+            return None;
+        }
+        let mut info = POINTER_INFO::default();
+        let known = unsafe { GetPointerInfo(pointer_id, &mut info) }.is_ok();
+        if !known && msg != WM_POINTERCAPTURECHANGED {
+            return None;
+        }
+        let flag = |flag: POINTER_FLAGS| info.pointerFlags.0 & flag.0 != 0;
+        let phase = match msg {
+            WM_POINTERCAPTURECHANGED => TouchPhase::Cancelled,
+            _ if flag(POINTER_FLAG_CANCELED) => TouchPhase::Cancelled,
+            WM_POINTERDOWN => TouchPhase::Started,
+            WM_POINTERUP => TouchPhase::Ended,
+            _ if flag(POINTER_FLAG_INCONTACT) => TouchPhase::Moved,
+            _ => return None,
+        };
+        let mut samples = vec![info];
+        if phase == TouchPhase::Moved && info.historyCount > 1 {
+            let mut count = info.historyCount;
+            let mut history = vec![POINTER_INFO::default(); count as usize];
+            if unsafe { GetPointerInfoHistory(pointer_id, &mut count, Some(history.as_mut_ptr())) }
+                .is_ok()
+            {
+                history.truncate(count as usize);
+                history.reverse();
+                samples = history;
+            }
+        }
+        let scale_factor = self.state.scale_factor.get();
+        let mut func = self.state.callbacks.input.take()?;
+        for sample in samples {
+            let mut point = sample.ptPixelLocation;
+            if known {
+                let _ = unsafe { ScreenToClient(handle, &mut point) };
+            }
+            func(PlatformInput::Touch(TouchEvent {
+                id: TouchId(u64::from(pointer_id)),
+                phase,
+                position: logical_point(point.x as f32, point.y as f32, scale_factor),
+                predicted_position: None,
+                force: None,
+                age: known.then(|| pointer_age(&sample)).flatten(),
+            }));
+        }
+        self.state.callbacks.input.set(Some(func));
+        Some(0)
+    }
+
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
         self.state.direct_manipulation.on_pointer_hit_test(wparam);
         None
@@ -1833,4 +1898,31 @@ fn notify_frame_changed(handle: HWND) {
         )
         .log_err();
     }
+}
+
+/// How long ago the system sampled a pointer: by its performance counter, or else by its tick.
+/// Ticks are read against one origin, so that the coarse tick of the moment of reading does
+/// not shift samples against each other.
+fn pointer_age(info: &POINTER_INFO) -> Option<Duration> {
+    if info.PerformanceCount != 0 {
+        let (mut now, mut frequency) = (0, 0);
+        unsafe { QueryPerformanceCounter(&mut now) }.ok()?;
+        unsafe { QueryPerformanceFrequency(&mut frequency) }.ok()?;
+        let ticks = u64::try_from(now)
+            .ok()?
+            .checked_sub(info.PerformanceCount)?;
+        let frequency = u64::try_from(frequency).ok().filter(|f| *f > 0)?;
+        return Some(Duration::from_secs_f64(ticks as f64 / frequency as f64));
+    }
+    thread_local! {
+        static TICK_ORIGIN: (std::time::Instant, u32) =
+            (std::time::Instant::now(), unsafe { GetTickCount() });
+    }
+    let (origin, origin_tick) = TICK_ORIGIN.with(|origin| *origin);
+    let since_origin = info.dwTime.wrapping_sub(origin_tick);
+    if since_origin > u32::MAX / 2 {
+        return None;
+    }
+    let sampled = origin + Duration::from_millis(u64::from(since_origin));
+    Some(std::time::Instant::now().saturating_duration_since(sampled))
 }

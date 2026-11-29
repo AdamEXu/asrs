@@ -371,6 +371,239 @@ diff --git a/src/directx_renderer.rs b/src/directx_renderer.rs
 +        );
 +    }
 +}
+diff --git a/src/events.rs b/src/events.rs
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -1,4 +1,5 @@
+-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
++// Modified by asrs: see patches/gpui-pre-windows-0.3.12.patch in the asrs repository.
++use std::{cell::Cell, rc::Rc, sync::atomic::Ordering, time::Duration};
+ 
+ use anyhow::Context as _;
+ use gpui_util::ResultExt;
+@@ -6,11 +7,15 @@
+     Win32::{
+         Foundation::*,
+         Graphics::Gdi::*,
+-        System::SystemServices::*,
++        System::{
++            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
++            SystemInformation::GetTickCount,
++            SystemServices::*,
++        },
+         UI::{
+             Controls::*,
+             HiDpi::*,
+-            Input::{Ime::*, KeyboardAndMouse::*},
++            Input::{Ime::*, KeyboardAndMouse::*, Pointer::*},
+             WindowsAndMessaging::*,
+         },
+     },
+@@ -155,6 +160,9 @@
+             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
+             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
+             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
++            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
++                self.handle_pointer_msg(handle, msg, wparam)
++            }
+             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
+             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
+             WM_GPUI_CURSOR_STYLE_CHANGED
+@@ -1341,6 +1349,63 @@
+         // between) is treated as a forced render so it both clears
+         // `skip_draws` and bypasses the view cache.
+         self.state.force_render_pending.set(true);
++        Some(0)
++    }
++
++    /// Touches and pen contacts as raw touches, for the gesture recognizer. Answering the message
++    /// keeps the system from promoting the pointer to a mouse. A move replays the samples the
++    /// system coalesced into it while the window was busy, so gestures see the whole stroke.
++    fn handle_pointer_msg(&self, handle: HWND, msg: u32, wparam: WPARAM) -> Option<isize> {
++        let pointer_id = wparam.loword() as u32;
++        let mut pointer_type = POINTER_INPUT_TYPE::default();
++        let typed = unsafe { GetPointerType(pointer_id, &mut pointer_type) }.is_ok();
++        let contact = typed && (pointer_type == PT_TOUCH || pointer_type == PT_PEN);
++        if !contact && (typed || msg != WM_POINTERCAPTURECHANGED) {
++            return None;
++        }
++        let mut info = POINTER_INFO::default();
++        let known = unsafe { GetPointerInfo(pointer_id, &mut info) }.is_ok();
++        if !known && msg != WM_POINTERCAPTURECHANGED {
++            return None;
++        }
++        let flag = |flag: POINTER_FLAGS| info.pointerFlags.0 & flag.0 != 0;
++        let phase = match msg {
++            WM_POINTERCAPTURECHANGED => TouchPhase::Cancelled,
++            _ if flag(POINTER_FLAG_CANCELED) => TouchPhase::Cancelled,
++            WM_POINTERDOWN => TouchPhase::Started,
++            WM_POINTERUP => TouchPhase::Ended,
++            _ if flag(POINTER_FLAG_INCONTACT) => TouchPhase::Moved,
++            _ => return None,
++        };
++        let mut samples = vec![info];
++        if phase == TouchPhase::Moved && info.historyCount > 1 {
++            let mut count = info.historyCount;
++            let mut history = vec![POINTER_INFO::default(); count as usize];
++            if unsafe { GetPointerInfoHistory(pointer_id, &mut count, Some(history.as_mut_ptr())) }
++                .is_ok()
++            {
++                history.truncate(count as usize);
++                history.reverse();
++                samples = history;
++            }
++        }
++        let scale_factor = self.state.scale_factor.get();
++        let mut func = self.state.callbacks.input.take()?;
++        for sample in samples {
++            let mut point = sample.ptPixelLocation;
++            if known {
++                let _ = unsafe { ScreenToClient(handle, &mut point) };
++            }
++            func(PlatformInput::Touch(TouchEvent {
++                id: TouchId(u64::from(pointer_id)),
++                phase,
++                position: logical_point(point.x as f32, point.y as f32, scale_factor),
++                predicted_position: None,
++                force: None,
++                age: known.then(|| pointer_age(&sample)).flatten(),
++            }));
++        }
++        self.state.callbacks.input.set(Some(func));
+         Some(0)
+     }
+ 
+@@ -1832,5 +1897,32 @@
+                 | SWP_NOZORDER,
+         )
+         .log_err();
++    }
++}
++
++/// How long ago the system sampled a pointer: by its performance counter, or else by its tick.
++/// Ticks are read against one origin, so that the coarse tick of the moment of reading does
++/// not shift samples against each other.
++fn pointer_age(info: &POINTER_INFO) -> Option<Duration> {
++    if info.PerformanceCount != 0 {
++        let (mut now, mut frequency) = (0, 0);
++        unsafe { QueryPerformanceCounter(&mut now) }.ok()?;
++        unsafe { QueryPerformanceFrequency(&mut frequency) }.ok()?;
++        let ticks = u64::try_from(now)
++            .ok()?
++            .checked_sub(info.PerformanceCount)?;
++        let frequency = u64::try_from(frequency).ok().filter(|f| *f > 0)?;
++        return Some(Duration::from_secs_f64(ticks as f64 / frequency as f64));
+     }
++    thread_local! {
++        static TICK_ORIGIN: (std::time::Instant, u32) =
++            (std::time::Instant::now(), unsafe { GetTickCount() });
++    }
++    let (origin, origin_tick) = TICK_ORIGIN.with(|origin| *origin);
++    let since_origin = info.dwTime.wrapping_sub(origin_tick);
++    if since_origin > u32::MAX / 2 {
++        return None;
++    }
++    let sampled = origin + Duration::from_millis(u64::from(since_origin));
++    Some(std::time::Instant::now().saturating_duration_since(sampled))
+ }
+diff --git a/src/platform.rs b/src/platform.rs
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -1,3 +1,4 @@
++// Modified by asrs: see patches/gpui-pre-windows-0.3.12.patch in the asrs repository.
+ use std::{
+     cell::{Cell, RefCell},
+     ffi::{OsStr, OsString},
+@@ -8,6 +9,7 @@
+         Arc,
+         atomic::{AtomicBool, Ordering},
+     },
++    time::Duration,
+ };
+ 
+ use anyhow::{Context as _, Result, anyhow};
+@@ -31,7 +33,15 @@
+             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
+             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+         },
+-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
++        UI::{
++            Controls::{POINTER_DEVICE_INFO, POINTER_DEVICE_TYPE_TOUCH},
++            Input::{
++                KeyboardAndMouse::*,
++                Pointer::{GetPointerDeviceRects, GetPointerDevices},
++            },
++            Shell::*,
++            WindowsAndMessaging::*,
++        },
+     },
+     core::*,
+ };
+@@ -519,6 +529,53 @@
+     OsString::from_wide(&encoded)
+ }
+ 
++/// The feel of Chromium's touch gestures on Windows: `GestureConfigurationAura`'s slop and long
++/// press, and the fling curve of its touchscreen.
++struct WindowsGestures;
++
++impl PlatformGestures for WindowsGestures {
++    fn tuning(&self) -> GestureTuning {
++        GestureTuning {
++            touch_slop: px(15.),
++            long_press_duration: Duration::from_millis(500),
++            scroll_physics: ScrollPhysics::PhysicsBased {
++                pixels_per_inch: touch_pixels_per_inch(),
++            },
++            pan_from_slop: true,
++            touch_drags_pan: true,
++            ..GestureTuning::default()
++        }
++    }
++}
++
++/// Chromium's `ScreenWin::GetPixelsPerInch` for the primary monitor: the density of the touch
++/// screen on it, or 96 without one.
++fn touch_pixels_per_inch() -> f32 {
++    const HIMETRIC_PER_INCH: f32 = 2540.;
++    let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
++    let mut count = 0;
++    if unsafe { GetPointerDevices(&mut count, None) }.is_err() || count == 0 {
++        return 96.;
++    }
++    let mut devices = vec![POINTER_DEVICE_INFO::default(); count as usize];
++    if unsafe { GetPointerDevices(&mut count, Some(devices.as_mut_ptr())) }.is_err() {
++        return 96.;
++    }
++    devices.truncate(count as usize);
++    devices
++        .iter()
++        .filter(|device| {
++            device.pointerDeviceType == POINTER_DEVICE_TYPE_TOUCH && device.monitor == monitor
++        })
++        .find_map(|device| {
++            let (mut himetric, mut display) = (RECT::default(), RECT::default());
++            unsafe { GetPointerDeviceRects(device.device, &mut himetric, &mut display) }.ok()?;
++            let inches = (himetric.bottom - himetric.top) as f32 / HIMETRIC_PER_INCH;
++            (inches > 0.).then(|| (display.bottom - display.top) as f32 / inches)
++        })
++        .unwrap_or(96.)
++}
++
+ impl Platform for WindowsPlatform {
+     fn platform_info(&self) -> gpui::PlatformInfo {
+         gpui::PlatformInfo {
+@@ -539,6 +596,10 @@
+         self.text_system.clone()
+     }
+ 
++    fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
++        Some(Rc::new(WindowsGestures))
++    }
++
+     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
+         Box::new(
+             WindowsKeyboardLayout::new()
 diff --git a/src/window.rs b/src/window.rs
 --- a/src/window.rs
 +++ b/src/window.rs
