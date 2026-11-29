@@ -1742,6 +1742,16 @@ app.whenReady().then(() => {
                 let only_lists = only.as_deref() == Some("list-look");
                 let only_tooltips = only.as_deref() == Some("tooltips");
                 if only_lists {
+                    let place = asrs_ui::gpui::Bounds::new(
+                        asrs_ui::gpui::point(px(2600.0), px(1500.0)),
+                        size(px(100.0), px(100.0)),
+                    );
+                    let options = asrs_ui::gpui::WindowOptions {
+                        window_bounds: Some(asrs_ui::gpui::WindowBounds::Windowed(place)),
+                        ..Default::default()
+                    };
+                    cx.update(|cx| cx.open_window(options, blank))
+                        .expect("a window that keeps the app running");
                     list_look(cx, &electron, &mut report).await;
                 } else if only_tooltips {
                     cx.update(|cx| windows::open_hub(cx, None, blank))
