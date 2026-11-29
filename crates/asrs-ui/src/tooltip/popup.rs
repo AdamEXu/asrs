@@ -95,7 +95,7 @@ impl Render for View {
         let style = style(font(self.gtk), self.direction);
         let lines = self.lines.iter().map(|line| {
             let line = if line.is_empty() { " " } else { line };
-            Text::new(line.to_owned(), style.clone())
+            Text::new(line.to_owned(), style)
                 .color(foreground >> 8)
                 .alpha(f32::from(foreground as u8) / 255.0)
         });
