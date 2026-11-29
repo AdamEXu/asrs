@@ -757,6 +757,7 @@ mod tests {
         idle.idle();
         assert!(idle.burst.is_none());
         assert_eq!(fields(&mut idle, "Long"), expected[1]);
+        drop(idle);
         std::fs::remove_file(path).unwrap();
     }
 
