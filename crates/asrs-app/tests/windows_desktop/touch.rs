@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use asrs_app::hub::{Hub, HubEvent};
 use asrs_app::views::frame::{FrameHost, HubFrame};
@@ -27,6 +28,7 @@ use asrs_ui::platform::probe::{
 use crate::desktop::{Electron, Report, fresh_boot, handle_of, sleep, with_window};
 
 const FRAME_MS: u64 = 16;
+const MOVE_STOPPED: Duration = Duration::from_millis(40);
 
 const PAGE: &str = r#"<body style="margin:0;font:14px sans-serif;user-select:none">
 <div id="scroll" style="position:absolute;left:20px;top:20px;width:200px;height:360px;overflow:auto"></div>
@@ -71,13 +73,18 @@ fn contact(id: u32, [x, y]: Point, phase: ContactPhase) -> Contact {
 
 type Frames = Vec<(Vec<Contact>, u64)>;
 
-/// Plays `frames` on the pointer's own thread, so they keep their pace while this one draws.
-async fn play(cx: &mut AsyncApp, pointer: &SyntheticPointer, frames: Frames) {
+/// Plays `frames` on the pointer's own thread, so they keep their pace while this one draws, and
+/// returns the longest this thread went without waking meanwhile.
+async fn play(cx: &mut AsyncApp, pointer: &SyntheticPointer, frames: Frames) -> Duration {
     let playing = pointer.play(frames);
+    let (mut woke, mut stalled) = (Instant::now(), Duration::ZERO);
     while !playing.is_finished() {
         sleep(cx, 4).await;
+        stalled = stalled.max(woke.elapsed());
+        woke = Instant::now();
     }
     playing.join().expect("playback");
+    stalled
 }
 
 /// A contact pressed at `from`, moved by `by` in `steps` frames, held still `hold` ms and lifted.
@@ -89,7 +96,7 @@ async fn stroke(
     by: Point,
     steps: u32,
     hold: u64,
-) {
+) -> Duration {
     let pen = kind == PointerKind::Pen;
     let at = |step: u32| {
         let t = if steps == 0 {
@@ -111,7 +118,7 @@ async fn stroke(
     if pen {
         frames.push(one(at(steps), ContactPhase::Hover));
     }
-    play(cx, pointer, frames).await;
+    play(cx, pointer, frames).await
 }
 
 /// Two fingers on either side of `center`, moved from `from` to `to` px apart in `steps` frames.
@@ -443,14 +450,24 @@ pub async fn run(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
     );
 
     let before = hub.table_top(cx);
-    stroke(cx, &touch, touched, from, [0.0, -200.0], 6, 0).await;
+    let stalled = stroke(cx, &touch, touched, from, [0.0, -200.0], 6, 0).await;
     sleep(cx, 2000).await;
     let coast = hub.table_top(cx) - before - 200.0;
-    report.check(
-        "touch: a flick flings the table on about as far as Chromium",
-        coast > 20.0 && coast > theirs.coast / 2.0 && coast < theirs.coast * 2.0,
-        format!("{coast}, Chromium {}", theirs.coast),
-    );
+    let flick = "touch: a flick flings the table on as far as Chromium";
+    if stalled >= MOVE_STOPPED {
+        println!(
+            "SKIP {flick}: the UI thread stalled {stalled:?} during the flick, and Chromium's \
+             tracker treats a finger as stopped after {MOVE_STOPPED:?} without a move; \
+             coasted {coast}, Chromium {}",
+            theirs.coast
+        );
+    } else {
+        report.check(
+            flick,
+            theirs.coast > 20.0 && near(coast, theirs.coast, theirs.coast * 0.2),
+            format!("{coast}, Chromium {}; stalled {stalled:?}", theirs.coast),
+        );
+    }
 
     let before = hub.table_top(cx);
     stroke(cx, &pen, PointerKind::Pen, from, [0.0, -120.0], 30, 300).await;
