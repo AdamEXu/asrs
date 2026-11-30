@@ -29,13 +29,35 @@ mod desktop {
     use std::io::{BufRead, BufReader, Write as _};
     use std::mem::size_of;
     use std::net::{TcpListener, TcpStream};
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::panic::AssertUnwindSafe;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use ::windows::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
+    };
+    use ::windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use ::windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        SearchPathW,
+    };
+    use ::windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use ::windows::Win32::System::Threading::{
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
+        WaitForSingleObject,
+    };
+    use ::windows::core::{Error, PCWSTR, PWSTR, w};
     use asrs_app::main_process;
     use asrs_app::menus::accelerator::Accelerator;
     use asrs_app::scenario;
@@ -62,28 +84,6 @@ mod desktop {
     use asrs_ui::theme::ThemeSource;
     use asrs_ui::tooltip;
     use futures_util::FutureExt as _;
-    use windows::Win32::Foundation::{
-        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
-    };
-    use windows::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        SearchPathW,
-    };
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
-    };
-    use windows::Win32::System::Threading::{
-        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForSingleObject,
-    };
-    use windows::core::{Error, PCWSTR, PWSTR, w};
 
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_CAPTION: u32 = 0x00c0_0000;
@@ -271,11 +271,11 @@ app.whenReady().then(() => {
             self.id
         }
 
-        fn kill(&mut self) -> windows::core::Result<()> {
+        fn kill(&mut self) -> ::windows::core::Result<()> {
             unsafe { TerminateJobObject(self.job.0, 1) }
         }
 
-        fn wait(&mut self) -> windows::core::Result<ExitStatus> {
+        fn wait(&mut self) -> ::windows::core::Result<ExitStatus> {
             if let Some(code) = self.exit_code {
                 return Ok(ExitStatus(code));
             }
@@ -301,7 +301,7 @@ app.whenReady().then(() => {
         }
     }
 
-    fn job_object() -> windows::core::Result<KernelHandle> {
+    fn job_object() -> ::windows::core::Result<KernelHandle> {
         let job = unsafe { CreateJobObjectW(None, PCWSTR::null())? };
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -316,7 +316,7 @@ app.whenReady().then(() => {
         Ok(KernelHandle(job))
     }
 
-    fn inheritable_nul(access: u32) -> windows::core::Result<KernelHandle> {
+    fn inheritable_nul(access: u32) -> ::windows::core::Result<KernelHandle> {
         let security = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             bInheritHandle: true.into(),
@@ -342,7 +342,7 @@ app.whenReady().then(() => {
     }
 
     impl AttributeList {
-        fn handle_list(handles: &[HANDLE]) -> windows::core::Result<Self> {
+        fn handle_list(handles: &[HANDLE]) -> ::windows::core::Result<Self> {
             let mut size = 0;
             unsafe {
                 let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
@@ -471,7 +471,7 @@ app.whenReady().then(() => {
         program: &OsStr,
         arguments: &[OsString],
         env_remove: &[&str],
-    ) -> windows::core::Result<ChildProcess> {
+    ) -> ::windows::core::Result<ChildProcess> {
         let job = job_object()?;
         let input = inheritable_nul(GENERIC_READ.0)?;
         let output = inheritable_nul(GENERIC_WRITE.0)?;
