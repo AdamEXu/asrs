@@ -15,6 +15,7 @@ const UNSAFE_ROOTS: &[&str] = &[
     "asrs-webview/src/parent.rs",
     "asrs-field3d/src/render/gl_clip.rs",
     "asrs-field3d/tests/load_memory.rs",
+    "asrs-app/tests/windows_desktop.rs",
 ];
 
 struct Rule {
