@@ -458,7 +458,7 @@ impl Frame {
         };
         let thickness = self.style.thickness() * self.scale;
         let bar = self.box_size()[1 - axis] - thickness;
-        let at = f64::from(f32::from(at - origin)) * self.scale - bar;
+        let at = (f64::from(f32::from(at - origin)) * self.scale).floor() - bar;
         let gutter = OFF_SIDE * thickness;
         at < -gutter || at > thickness + gutter
     }

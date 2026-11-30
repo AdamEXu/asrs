@@ -609,6 +609,7 @@
     "scroll/keys/macos-aarch64": {"cases":132,"content":"38f0b3492993a904","generator":"f723b8d5b425ee2e","spec":"parity/specs/scroll/keys.entry.json","zone":"UTC","generatedOn":"macos-aarch64"},
     "scroll/settings/linux-x86_64": {"cases":252,"content":"a7a6e8ceaae60897","generator":"b075d7e9d8bfa553","spec":"parity/specs/scroll/settings.entry.json","zone":"UTC","generatedOn":"linux-x86_64"},
     "scroll/settings/macos-aarch64": {"cases":504,"content":"7c3033b824b8b515","generator":"b075d7e9d8bfa553","spec":"parity/specs/scroll/settings.entry.json","zone":"UTC","generatedOn":"macos-aarch64"},
+    "scroll/snap/windows-x86_64": {"cases":96,"content":"05a9314614e63106","generator":"d8f68f5adf6239fa","spec":"parity/specs/scroll/snap.entry.json","zone":"UTC","generatedOn":"windows-x86_64"},
     "scroll/thumb/windows-x86_64": {"cases":276,"content":"5ea422bd3c5e7441","generator":"e8435c1e034b575f","spec":"parity/specs/scroll/thumb.entry.json","zone":"UTC","generatedOn":"windows-x86_64"},
     "selection/gestures/linux-aarch64": {"cases":6281,"content":"243918f6f5a3cde5","generator":"43821f2ff5452e20","spec":"parity/specs/selection/gestures.entry.json","zone":"UTC","generatedOn":"linux-aarch64"},
     "selection/gestures/macos-aarch64": {"cases":6292,"content":"e90f8b61ac66183b","generator":"43821f2ff5452e20","spec":"parity/specs/selection/gestures.entry.json","zone":"UTC","generatedOn":"macos-aarch64"},

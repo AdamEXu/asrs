@@ -1287,6 +1287,9 @@ covers `scrollersMain` (`BORROWED_INPUTS` in `xtask/src/vectors.rs`). `scroll/ar
 rest, hovered and pressed; `spin_buttons.rs` replays the second. `scroll/thumb`, also Windows alone,
 records whole bars with the thumb at rest, hovered and pressed, across offsets near the ends, the
 least length and boxes too short for a full thumb, which Chromium rasterizes on the CPU there.
+`scroll/snap`, Windows alone as well, drags each bar's thumb off its sides and back: the thumb
+returns to where the drag began while the pointer is more than eight bar thicknesses beside the
+bar, and follows it again when it comes back.
 Electron's main process prints a CRLF before its output on Windows, which `gen` drops.
 
 ## Tooltip recordings
