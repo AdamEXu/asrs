@@ -68,6 +68,7 @@ mod desktop {
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        SearchPathW,
     };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -413,15 +414,50 @@ app.whenReady().then(() => {
         value.encode_wide().chain([0]).collect()
     }
 
-    fn environment_without(names: &[&str]) -> Vec<u16> {
-        let mut block = Vec::new();
-        for (key, value) in std::env::vars_os() {
-            if names
-                .iter()
-                .any(|name| key.to_string_lossy().eq_ignore_ascii_case(name))
-            {
-                continue;
+    fn resolve_program(program: &OsStr) -> OsString {
+        if Path::new(program).components().count() != 1 {
+            return program.to_os_string();
+        }
+        let file = wide(program);
+        let extension = wide(OsStr::new(".exe"));
+        unsafe {
+            let needed = SearchPathW(
+                PCWSTR::null(),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(extension.as_ptr()),
+                None,
+                None,
+            );
+            if needed == 0 {
+                return program.to_os_string();
             }
+            let mut found = vec![0; needed as usize];
+            let length = SearchPathW(
+                PCWSTR::null(),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(extension.as_ptr()),
+                Some(&mut found),
+                None,
+            ) as usize;
+            if length == 0 || length >= found.len() {
+                return program.to_os_string();
+            }
+            found.truncate(length);
+            OsString::from_wide(&found)
+        }
+    }
+
+    fn environment_without(names: &[&str]) -> Vec<u16> {
+        let mut variables: Vec<_> = std::env::vars_os()
+            .filter(|(key, _)| {
+                !names
+                    .iter()
+                    .any(|name| key.to_string_lossy().eq_ignore_ascii_case(name))
+            })
+            .collect();
+        variables.sort_by_key(|(key, _)| key.to_string_lossy().to_lowercase());
+        let mut block = Vec::new();
+        for (key, value) in variables {
             block.extend(key.encode_wide());
             block.push(b'=' as u16);
             block.extend(value.encode_wide());
@@ -453,8 +489,9 @@ app.whenReady().then(() => {
             },
             lpAttributeList: attributes.list,
         };
-        let application = wide(program);
-        let mut command = command_line(program, arguments);
+        let program = resolve_program(program);
+        let application = wide(&program);
+        let mut command = command_line(&program, arguments);
         let environment = environment_without(env_remove);
         let mut information = PROCESS_INFORMATION::default();
         unsafe {
