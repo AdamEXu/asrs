@@ -134,10 +134,6 @@ pub struct TouchEvent {
     pub predicted_position: Option<Point<Pixels>>,
     /// Normalized touch force in `0.0..=1.0`, if the hardware reports it.
     pub force: Option<f32>,
-    /// How long before its dispatch the platform sampled the touch, if it
-    /// says. Gestures time the touch by it, so input that waited behind a slow
-    /// frame keeps the pace the finger moved at.
-    pub age: Option<std::time::Duration>,
 }
 
 impl Sealed for TouchEvent {}
