@@ -26,9 +26,10 @@ use strips::{differs, expand, largest};
 
 /// The host whose recording stands for this one: Blink's offsets and Skia's GPU rasterization, which
 /// the recorder runs on SwiftShader on Linux, are the same on both of a system's architectures.
-/// `scroll/arrows` holds the Segoe Fluent Icons arrows of Windows alone.
+/// `scroll/arrows` and `scroll/thumb` hold Windows' Segoe Fluent Icons arrows and CPU-rasterized
+/// thumbs alone.
 fn host(id: &str) -> &'static str {
-    if id == "scroll/arrows" {
+    if WINDOWS.contains(&id) {
         "windows-x86_64"
     } else if cfg!(target_os = "macos") {
         "macos-aarch64"
@@ -36,6 +37,7 @@ fn host(id: &str) -> &'static str {
         "linux-x86_64"
     }
 }
+const WINDOWS: [&str; 2] = ["scroll/arrows", "scroll/thumb"];
 const FRAME: Duration = Duration::from_millis(10);
 /// How long the recorder waits for offsets to stay the same.
 const SETTLE: u32 = 27;
@@ -576,8 +578,8 @@ fn fades_end(headless: &mut HeadlessCapture) {
     assert_eq!(faded, after, "frames after the fade");
 }
 
-/// `scroll/arrows` on Windows, where the recording has the icon font's arrows.
-fn windows_arrows() {
+/// The Windows vectors, whose strips have the icon font's arrows.
+fn windows_bars() {
     if asrs_parity::ci::skip_in_ci("scroll vectors", "a desktop") {
         return;
     }
@@ -586,16 +588,17 @@ fn windows_arrows() {
         return;
     }
     let mut headless = HeadlessCapture::new(Arc::new(())).expect("headless");
-    let ([offsets, strips, _], worst) = replay(&mut headless, "scroll/arrows");
-    let compared = strips;
-    assert!(compared > 0, "scroll/arrows: nothing compared");
-    println!("scroll/arrows: {offsets} offsets, {strips} strips, at most {worst} levels off");
+    for id in WINDOWS {
+        let ([offsets, strips, _], worst) = replay(&mut headless, id);
+        assert!(strips > 0, "{id}: nothing compared");
+        println!("{id}: {offsets} offsets, {strips} strips, at most {worst} levels off");
+    }
     println!("scroll_vectors: ok");
 }
 
 fn main() {
     if cfg!(windows) {
-        windows_arrows();
+        windows_bars();
         return;
     }
     if !cfg!(any(target_os = "macos", target_os = "linux")) {
