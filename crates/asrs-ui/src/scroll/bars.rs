@@ -180,9 +180,12 @@ pub fn geometry(style: Style, extent: &Extent, rect: [f64; 2], scale: f64) -> [O
         }
         let button = (style.button() * scale).min((track / 2.0).floor());
         let inner = track - 2.0 * button;
-        let length = (inner * client / content[a])
-            .round()
-            .max(style.min_thumb() * scale);
+        let proportion = match style {
+            // `ScrollbarTheme::ThumbLength`, in floats.
+            Style::Fluent => f64::from((client as f32 / content[a] as f32 * inner as f32).round()),
+            _ => (inner * client / content[a]).round(),
+        };
+        let length = proportion.max(style.min_thumb() * scale);
         let length = match style {
             // The themes do not scale the room a thumb needs.
             Style::Overlay | Style::Classic if inner <= style.min_thumb() => 0.0,
@@ -190,10 +193,17 @@ pub fn geometry(style: Style, extent: &Extent, rect: [f64; 2], scale: f64) -> [O
         };
         let max = content[a] - client;
         let offset = (extent.offset[a] * scale).clamp(0.0, max);
+        let travel = match style {
+            // cc's `ComputeThumbQuadRect`, which places a composited thumb in floats.
+            Style::Fluent => {
+                f64::from((offset as f32 / max as f32 * (inner - length) as f32).trunc())
+            }
+            _ => (offset / max * (inner - length)).floor(),
+        };
         Some(Bar {
             track,
             button,
-            thumb: button + (offset / max * (inner - length)).floor(),
+            thumb: button + travel,
             length,
             max,
             offset,
@@ -644,8 +654,9 @@ impl Frame {
         };
         let radius = w.min(h) / 2.0;
         let color = faded(color, alpha);
-        // Ganesh covers a corner by its distance, as GPUI's quads do.
-        if alpha < 1.0 || self.style == Style::Fluent {
+        // Ganesh covers a corner by its distance, as GPUI's quads do. Windows rasterizes the Fluent
+        // thumb with CPU Skia's scan converter instead.
+        if alpha < 1.0 || (self.style == Style::Fluent && !cfg!(windows)) {
             let mut quad = fill(bounds, rgba(color));
             quad.corner_radii = Corners::all(px((radius / scale) as f32));
             window.paint_quad(quad);

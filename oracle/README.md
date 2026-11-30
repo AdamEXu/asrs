@@ -1284,8 +1284,10 @@ held on a track goes can differ by a frame, and a fade's begin and end are round
 `crates/asrs-app/tests/scroll_vectors.rs` replays the vectors. The entry's generator hash also
 covers `scrollersMain` (`BORROWED_INPUTS` in `xtask/src/vectors.rs`). `scroll/arrows` and
 `form/spin-arrows` use the entry on Windows alone, for the buttons' Segoe Fluent Icons arrows at
-rest, hovered and pressed; `spin_buttons.rs` replays the second. Electron's main process prints a
-CRLF before its output there, which `gen` drops.
+rest, hovered and pressed; `spin_buttons.rs` replays the second. `scroll/thumb`, also Windows alone,
+records whole bars with the thumb at rest, hovered and pressed, across offsets near the ends, the
+least length and boxes too short for a full thumb, which Chromium rasterizes on the CPU there.
+Electron's main process prints a CRLF before its output on Windows, which `gen` drops.
 
 ## Tooltip recordings
 
