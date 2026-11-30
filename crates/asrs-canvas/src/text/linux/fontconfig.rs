@@ -84,6 +84,7 @@ pub struct RenderStyle {
 
 #[derive(Clone, Debug)]
 pub struct Match {
+    pub family: String,
     pub path: PathBuf,
     /// The face index, with the named instance of a variable font in its upper half.
     pub index: u32,
@@ -236,6 +237,7 @@ fn is_valid(pattern: *mut FcPattern) -> bool {
 fn describe(pattern: *mut FcPattern) -> Option<Match> {
     let weight = get_integer(pattern, STYLE_WEIGHT).unwrap_or(WEIGHT_REGULAR);
     Some(Match {
+        family: get_string(pattern, FAMILY, 0).unwrap_or_default(),
         path: PathBuf::from(get_string(pattern, FILE, 0)?),
         index: get_integer(pattern, INDEX).unwrap_or(0) as u32,
         weight: map_ranges(weight as f32, WEIGHTS.iter().map(|&(css, fc)| (fc, css))).round(),

@@ -238,6 +238,10 @@ impl DirectWrite {
     /// The typeface of a font: Chromium's default family for a generic name or the named one,
     /// then `GetLastResortFallbackFont`.
     fn resolve(&mut self, spec: &FontSpec) -> Option<usize> {
+        self.resolve_named(spec).map(|(_, typeface)| typeface)
+    }
+
+    fn resolve_named(&mut self, spec: &FontSpec) -> Option<(String, usize)> {
         let family = match spec.family {
             Family::System => self.system_family.clone(),
             Family::SansSerif | Family::Arial | Family::HelveticaNeue => "Arial".to_owned(),
@@ -256,7 +260,10 @@ impl DirectWrite {
         ];
         std::iter::once(family.as_str())
             .chain(last_resort)
-            .find_map(|family| self.match_family(family, spec.weight, spec.italic))
+            .find_map(|family| {
+                let typeface = self.match_family(family, spec.weight, spec.italic)?;
+                Some((family.to_owned(), typeface))
+            })
     }
 
     fn fallback_typeface(&mut self, spec: &FontSpec, c: char, emoji: bool) -> Option<usize> {
@@ -854,6 +861,10 @@ fn is_noncharacter(c: char) -> bool {
 impl TextBackend for DirectWrite {
     fn shape(&mut self, spec: &FontSpec, text: &str, zoom: f32) -> Shaped {
         harfbuzz::shape(self, spec, text, zoom)
+    }
+
+    fn family_name(&mut self, spec: &FontSpec) -> Option<String> {
+        Some(self.resolve_named(spec)?.0)
     }
 
     fn shape_run(&mut self, spec: &FontSpec, text: &str, zoom: f32) -> Shaped {
