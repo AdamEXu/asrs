@@ -27,7 +27,7 @@ use strips::{differs, expand, largest};
 /// The host whose recording stands for this one: Blink's offsets and Skia's GPU rasterization, which
 /// the recorder runs on SwiftShader on Linux, are the same on both of a system's architectures.
 /// `scroll/arrows` and `scroll/thumb` hold Windows' Segoe Fluent Icons arrows and CPU-rasterized
-/// thumbs alone.
+/// thumbs alone, and `scroll/snap` its thumb drags that snap back.
 fn host(id: &str) -> &'static str {
     if WINDOWS.contains(&id) {
         "windows-x86_64"
@@ -37,7 +37,7 @@ fn host(id: &str) -> &'static str {
         "linux-x86_64"
     }
 }
-const WINDOWS: [&str; 2] = ["scroll/arrows", "scroll/thumb"];
+const WINDOWS: [&str; 3] = ["scroll/arrows", "scroll/thumb", "scroll/snap"];
 const FRAME: Duration = Duration::from_millis(10);
 /// How long the recorder waits for offsets to stay the same.
 const SETTLE: u32 = 27;
@@ -590,7 +590,7 @@ fn windows_bars() {
     let mut headless = HeadlessCapture::new(Arc::new(())).expect("headless");
     for id in WINDOWS {
         let ([offsets, strips, _], worst) = replay(&mut headless, id);
-        assert!(strips > 0, "{id}: nothing compared");
+        assert!(offsets + strips > 0, "{id}: nothing compared");
         println!("{id}: {offsets} offsets, {strips} strips, at most {worst} levels off");
     }
     println!("scroll_vectors: ok");

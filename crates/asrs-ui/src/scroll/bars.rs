@@ -138,6 +138,10 @@ const EXPANSION: f64 = 250.0;
 /// `kInitialAutoscrollTimerDelay`, and the steps a held press scrolls by a second.
 const HELD_DELAY: f64 = 250.0;
 const HELD_STEPS: f64 = 20.0;
+/// Whether a thumb drag goes back to where it began while the pointer is far off the bar
+/// (`ScrollbarThemeAura::SupportsDragSnapBack`), and how far, in bar thicknesses.
+const SNAPS_BACK: bool = cfg!(target_os = "windows");
+const OFF_SIDE: f64 = 8.0;
 
 /// One bar, in device px: along its axis, and from the box's far edge across it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -254,6 +258,8 @@ struct Drag {
     axis: usize,
     pointer: f64,
     offset: f64,
+    /// The offset when the press began.
+    origin: f64,
     /// The largest offset as of the last move.
     max: f64,
 }
@@ -438,6 +444,23 @@ impl Frame {
             && at[axis] < bar.track;
         let thumb = at[axis] >= bar.thumb && at[axis] < bar.thumb + bar.length;
         inside.then_some((at[axis], thumb))
+    }
+
+    /// Whether a thumb drag's pointer is outside the gutters beside `axis`' bar, as cc's
+    /// `ScrollbarController::SnapToDragOrigin` measures them.
+    fn far_off(&self, axis: usize, position: Point<Pixels>) -> bool {
+        if !SNAPS_BACK {
+            return false;
+        }
+        let (at, origin) = match axis {
+            1 => (position.x, self.bounds.origin.x),
+            _ => (position.y, self.bounds.origin.y),
+        };
+        let thickness = self.style.thickness() * self.scale;
+        let bar = self.box_size()[1 - axis] - thickness;
+        let at = f64::from(f32::from(at - origin)) * self.scale - bar;
+        let gutter = OFF_SIDE * thickness;
+        at < -gutter || at > thickness + gutter
     }
 
     /// [`Frame::over`] of each bar that nothing covers there.
@@ -815,6 +838,7 @@ fn listen(
                         axis,
                         pointer,
                         offset,
+                        origin: offset,
                         max: bar.max,
                     });
                 } else if jump && bar.button == 0.0 {
@@ -825,6 +849,7 @@ fn listen(
                         axis,
                         pointer,
                         offset: to[axis],
+                        origin: offset,
                         max: bar.max,
                     });
                     drop(state);
@@ -865,6 +890,14 @@ fn listen(
                     inner.drag = None;
                 } else if let Some(bar) = frame.bars[drag.axis] {
                     let pointer = client(event.position)[drag.axis];
+                    if frame.far_off(drag.axis, event.position) {
+                        let mut to = extent.offset;
+                        to[drag.axis] = drag.origin.min(bar.max / frame.scale);
+                        drop(inner);
+                        cx.stop_propagation();
+                        request(Request::To(to), window, cx);
+                        return;
+                    }
                     if drag.max != bar.max {
                         drag.max = bar.max;
                         drag.pointer = pointer;
