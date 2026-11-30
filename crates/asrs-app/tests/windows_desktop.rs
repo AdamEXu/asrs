@@ -2147,6 +2147,7 @@ app.whenReady().then(() => {
                     );
                 }
                 report.summary();
+                let _ = std::io::stdout().flush();
                 std::process::exit(i32::from(!report.failed.is_empty()));
             })
             .detach();
