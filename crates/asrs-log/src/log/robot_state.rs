@@ -3,7 +3,7 @@ use asrs_js::string::JsString;
 use asrs_js::time::{self, Clock, FixedZone};
 
 use super::log_core::timestamp_union;
-use super::log_key_utils::find_key;
+use super::log_key_utils::{apply_key_prefix, extract_merge_prefix, find_key, is_child_log};
 use super::log_util::get_or_default;
 use super::{Log, LogValueSetBoolean};
 use crate::match_info::{MatchInfo, MatchType};
@@ -149,6 +149,55 @@ fn ends_with(key: &JsString, suffix: &str) -> bool {
 
 pub fn get_enabled_key(log: &Log) -> Option<JsString> {
     find_key(log, &js_strings(ENABLED_KEYS))
+}
+
+/// `findKey(log, AKIT_TIMESTAMP_KEYS)`, which replaced exact key matches in upstream 5cedf1fa,
+/// after the pinned commit.
+pub fn get_akit_timestamp_key(log: &Log) -> Option<JsString> {
+    find_key(log, &js_strings(AKIT_TIMESTAMP_KEYS))
+}
+
+/// The keys of the embedded child logs, for [`get_akit_timestamp_key_for_field`].
+pub fn child_log_keys(log: &Log) -> Vec<&JsString> {
+    log.field_keys()
+        .filter(|key| is_child_log(log.get_wpilib_type(key), log.get_structured_type(key)))
+        .collect()
+}
+
+/// `getAkitTimestampKeyForField`: the timestamp key of the merged or child log `field_key` is
+/// in, if AdvantageKit logged the field. Upstream added it in 5cedf1fa, after the pinned commit.
+pub fn get_akit_timestamp_key_for_field(
+    log: &Log,
+    field_key: &JsString,
+    child_log_keys: &[&JsString],
+) -> Option<JsString> {
+    let units = field_key.units();
+    let mut log_prefix = extract_merge_prefix(field_key);
+    for &child_key in child_log_keys {
+        if child_key.len() > log_prefix.len()
+            && units
+                .strip_prefix(child_key.units())
+                .is_some_and(|rest| rest.first() == Some(&u16::from(b'/')))
+        {
+            log_prefix = child_key.clone();
+        }
+    }
+
+    let local_key = JsString::from_units(units[log_prefix.len()..].to_vec());
+    let starts_with = |prefixes: &[&str]| {
+        prefixes
+            .iter()
+            .any(|&prefix| local_key.starts_with(&JsString::from(prefix), None))
+    };
+    let timestamp_key = if starts_with(&["NT:/AdvantageKit/", "/NT:/AdvantageKit/"]) {
+        "NT:/AdvantageKit/Timestamp"
+    } else if starts_with(&["NT:", "/NT:", "DS:", "/DS:"]) || !starts_with(&["/"]) {
+        return None;
+    } else {
+        "/Timestamp"
+    };
+    let key = apply_key_prefix(&log_prefix, &JsString::from(timestamp_key));
+    log.get_field(&key).is_some().then_some(key)
 }
 
 /// `getEnabledData`: boolean enabled series, or null when no key or no samples.
@@ -513,4 +562,76 @@ pub fn get_match_info(log: &Log, clock: &dyn Clock) -> Option<MatchInfo> {
         None,
     );
     Some(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log::LoggableType;
+
+    // Expectations recorded from upstream's function at 5cedf1fa.
+    #[test]
+    fn akit_timestamp_key_is_scoped_to_the_fields_log() {
+        let mut log = Log::new(true);
+        for key in [
+            "/Timestamp",
+            "NT:/AdvantageKit/Timestamp",
+            "/Log0/Timestamp",
+            "Log1/Timestamp",
+            "/Log1/NT:/AdvantageKit/Timestamp",
+            "/Log2/NT:/AdvantageKit/Timestamp",
+            "/Log0/Cam/Timestamp",
+            "/Log0/Cam/Sub/NT:/AdvantageKit/Timestamp",
+            "/Cam/Timestamp",
+        ] {
+            log.create_blank_field(&JsString::from(key), LoggableType::Number);
+        }
+        for key in ["/Log0/Cam", "/Log0/Cam/Sub", "/Cam"] {
+            let key = JsString::from(key);
+            log.create_blank_field(&key, LoggableType::Raw);
+            log.set_wpilib_type(&key, JsString::from("log:wpilog"));
+        }
+        for (field, expected) in [
+            ("/V", Some("/Timestamp")),
+            ("V", None),
+            ("NT:/V", None),
+            ("/NT:/V", None),
+            ("DS:enabled", None),
+            ("/DS:enabled", None),
+            ("NT:/AdvantageKit/V", Some("NT:/AdvantageKit/Timestamp")),
+            ("/NT:/AdvantageKit/V", Some("NT:/AdvantageKit/Timestamp")),
+            ("/Log0/V", Some("/Log0/Timestamp")),
+            ("/Log0", None),
+            ("/Log0V", None),
+            ("Log1/V", Some("Log1/Timestamp")),
+            ("/Log1/V", None),
+            (
+                "/Log1/NT:/AdvantageKit/V",
+                Some("/Log1/NT:/AdvantageKit/Timestamp"),
+            ),
+            ("/Log1/NT:/V", None),
+            ("/Log2/V", None),
+            ("/Log0/Cam/V", Some("/Log0/Cam/Timestamp")),
+            ("/Log0/Cam", Some("/Log0/Timestamp")),
+            ("/Log0/Camera", Some("/Log0/Timestamp")),
+            ("/Log0/Cam/NT:/AdvantageKit/V", None),
+            (
+                "/Log0/Cam/Sub/NT:/AdvantageKit/V",
+                Some("/Log0/Cam/Sub/NT:/AdvantageKit/Timestamp"),
+            ),
+            ("/Log0/Cam/Sub/V", None),
+            ("/Cam/V", Some("/Cam/Timestamp")),
+            ("/Cam:V", Some("/Timestamp")),
+        ] {
+            assert_eq!(
+                get_akit_timestamp_key_for_field(
+                    &log,
+                    &JsString::from(field),
+                    &child_log_keys(&log)
+                ),
+                expected.map(JsString::from),
+                "{field}"
+            );
+        }
+    }
 }

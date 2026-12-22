@@ -93,9 +93,111 @@ fn log_sequences() {
     check_fn_vectors("log/core", dispatch);
 }
 
+/// Line, result, element of a `units` result, recorded unit, fixed unit.
+type FixedUnit = (
+    usize,
+    usize,
+    Option<usize>,
+    Option<&'static str>,
+    &'static str,
+);
+
+/// `getUnit` results in `log/writers` that upstream a9a8ab1e and bf0e5051 changed after the pinned
+/// commit. The fixed units come from upstream's `Log.ts` with both changes applied. Delete this
+/// once the pin includes them.
+#[rustfmt::skip]
+const FIXED_UNITS: [FixedUnit; 60] = [
+    (11, 5, Some(32), None, "amps"),
+    (15, 17, Some(0), None, "meters/second"),
+    (23, 12, Some(4), None, "radians"),
+    (26, 12, Some(6), None, "radians"),
+    (29, 12, Some(3), None, "meters/second"),
+    (54, 12, Some(79), None, "amps"),
+    (63, 18, Some(37), None, "meters"),
+    (63, 18, Some(41), None, "meters/second"),
+    (65, 4, None, None, "volts"),
+    (65, 18, Some(1), None, "volts"),
+    (65, 18, Some(7), None, "meters/second"),
+    (87, 17, Some(31), Some("degrees"), "meters"),
+    (99, 10, Some(3), None, "radians"),
+    (107, 4, None, Some("radians/second"), "meters"),
+    (107, 5, None, Some("radians/second"), "meters"),
+    (107, 18, Some(4), Some("radians/second"), "meters"),
+    (107, 18, Some(20), None, "meters/second"),
+    (109, 17, Some(115), None, "meters/second"),
+    (117, 16, Some(3), None, "radians"),
+    (119, 14, Some(75), None, "amps"),
+    (122, 28, Some(5), None, "radians"),
+    (122, 28, Some(14), None, "meters/second"),
+    (128, 11, Some(7), None, "meters"),
+    (136, 12, None, None, "volts"),
+    (136, 20, Some(9), None, "volts"),
+    (141, 26, Some(5), None, "meters/second"),
+    (154, 6, None, None, "meters/second"),
+    (154, 14, Some(54), Some("rotations/minute"), "volts"),
+    (154, 14, Some(55), None, "meters/second"),
+    (155, 9, Some(0), None, "meters/second"),
+    (156, 0, None, Some("celsius"), "volts"),
+    (165, 1, None, Some("celsius"), "meters"),
+    (165, 14, Some(1), Some("celsius"), "meters"),
+    (176, 15, Some(4), None, "radians"),
+    (177, 15, Some(2), None, "meters/second"),
+    (186, 12, Some(40), None, "amps"),
+    (202, 25, Some(4), None, "meters/second"),
+    (218, 16, Some(7), None, "meters/second"),
+    (221, 10, Some(19), None, "radians"),
+    (234, 15, Some(1), Some("rotations/minute"), "meters"),
+    (239, 7, None, Some("rotations/minute"), "meters"),
+    (239, 17, Some(1), Some("rotations/minute"), "meters"),
+    (239, 17, Some(10), None, "radians"),
+    (254, 20, Some(25), None, "meters/second"),
+    (273, 13, Some(26), None, "radians"),
+    (275, 9, Some(55), None, "amps"),
+    (279, 21, Some(3), None, "meters/second"),
+    (280, 26, Some(10), None, "meters/second"),
+    (282, 15, Some(42), None, "meters/second"),
+    (285, 21, Some(17), None, "meters/second"),
+    (290, 8, Some(1), Some("degrees"), "volts"),
+    (290, 8, Some(2), None, "meters/second"),
+    (294, 22, Some(1), None, "radians"),
+    (301, 0, Some(12), None, "meters"),
+    (301, 0, Some(13), Some("inches"), "meters"),
+    (301, 0, Some(42), None, "meters"),
+    (301, 0, Some(43), Some("inches"), "meters"),
+    (301, 0, Some(44), None, "volts"),
+    (301, 0, Some(45), Some("inches"), "volts"),
+    (313, 2, Some(50), None, "amps"),
+];
+
+/// Checks the fixed units, then puts the recorded ones back so that the rest of the result is
+/// still compared with the vector exactly.
+fn restore_recorded_units(line: usize, response: &mut Response) -> usize {
+    let mut restored = 0;
+    for &(_, result, element, recorded, fixed) in FIXED_UNITS.iter().filter(|u| u.0 == line) {
+        let Response::Ok(Value::Array(results)) = &mut *response else {
+            panic!("line {line}: no results");
+        };
+        let unit = match (&mut results[result], element) {
+            (Value::Array(units), Some(element)) => &mut units[element],
+            (unit, None) => unit,
+            (other, Some(_)) => panic!("line {line}: result {result} is {other:?}"),
+        };
+        assert_eq!(*unit, s(fixed), "line {line}: result {result} {element:?}");
+        *unit = recorded.map_or(Value::Null, s);
+        restored += 1;
+    }
+    restored
+}
+
 #[test]
 fn log_writers() {
-    check_fn_vectors("log/writers", dispatch);
+    let mut restored = 0;
+    check_fn_vectors("log/writers", |case| {
+        let mut response = dispatch(case);
+        restored += restore_recorded_units(case.record.line, &mut response);
+        response
+    });
+    assert_eq!(restored, FIXED_UNITS.len());
 }
 
 #[test]

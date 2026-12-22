@@ -75,7 +75,7 @@ use asrs_parity::Value;
 use asrs_parity::geometry::{GeometryRecord, ScriptedReads};
 use asrs_parity::json::Json;
 use asrs_parity::tally::Tally;
-use asrs_parity::vectors::{Record, load, vectors_dir};
+use asrs_parity::vectors::{Record, Superseded, load, supersede, vectors_dir};
 
 const CASES: &str = "dom/source-list";
 
@@ -1245,8 +1245,130 @@ fn finish_case(id: &str, mut harness: Harness) -> Result<Stats, String> {
     Ok(harness.stats)
 }
 
+const NO_COLOR: &str = "TypeError: Cannot read properties of undefined (reading 'startsWith')";
+
+/// The `setState` at `line` no longer throws for its missing colour option, and goes on to measure
+/// the type name, `width` px wide wherever else the vector shows that name.
+fn no_longer_throws(line: usize, width: f64) -> [Superseded; 3] {
+    let read = format!(
+        r#"{{"read":"clientWidth","el":"body:1>div.source-list:24>div.type-name:0","value":{{"n":"{:016x}"}}}}"#,
+        width.to_bits()
+    );
+    [
+        Superseded::new(line, r#"{"sl":"#, format!("{read}\n{{\"sl\":")),
+        Superseded::new(line, format!(r#","threw":"{NO_COLOR}""#), ""),
+        Superseded::new(
+            line + 1,
+            format!(r#"{{"exception":"eval","error":"{NO_COLOR}"}}"#),
+            "",
+        ),
+    ]
+}
+
+/// The dump at `line` shows the one item of a list drawn, and the hand icon of an empty list gone.
+fn now_drawn(line: usize, symbol: &str, color: &str, name: &str, key: &str) -> [Superseded; 2] {
+    [
+        Superseded::new(
+            line,
+            r#"["",null,"","","","","symbols/visibility.svg","Toggle field visibility","#,
+            format!(
+                r#"["symbols/sourceList/{symbol}.svg","{color}","{name}","{key}","","{key}","symbols/visibility.svg","Hide field","#
+            ),
+        ),
+        Superseded::new(
+            line,
+            r#"["handIcon",["0.15","opacity 1s ease-in 1s"]]"#,
+            r#"["handIcon",["0",""]]"#,
+        ),
+    ]
+}
+
+/// What AdvantageScope 771f298d (#471), ported ahead of the pin, changes in these vectors. Delete
+/// this once they are recorded from an upstream that has it.
+fn superseded() -> [(&'static str, Vec<Superseded>); 2] {
+    [
+        ("dom/source-list/restored-items", restored_items_changes()),
+        ("dom/source-list/field-2d", field_2d_changes()),
+    ]
+}
+
+fn restored_items_changes() -> Vec<Superseded> {
+    let mut changes = Vec::new();
+    for (line, width) in [
+        (40, 92.0),
+        (80, 92.0),
+        (90, 92.0),
+        (100, 92.0),
+        (780, 0.0),
+        (824, 0.0),
+        (1747, 46.0),
+        (1982, 46.0),
+    ] {
+        changes.extend(no_longer_throws(line, width));
+    }
+    let left = "/Drive/LeftVelocity";
+    for line in [48, 88, 98, 108] {
+        changes.extend(now_drawn(line, "menu", "#000000", "Independent:", left));
+    }
+    for line in [783, 794, 827, 838] {
+        changes.extend(now_drawn(line, "floor", "#000000", "", left));
+    }
+    for (line, options) in [
+        (49, r#"{"o":[]}"#),
+        (59, r#"{"o":[]}"#),
+        (69, r#"{"o":[]}"#),
+        (79, r#"{"o":[]}"#),
+        (89, r#""abc""#),
+        (99, "[]"),
+        (109, r#"{"n":"4014000000000000"}"#),
+    ] {
+        let entry = format!(
+            r#"["statistics",{{"o":[["{left}",{{"o":[["type","independent"],["options",{options}]]}}]]}}]"#
+        );
+        changes.push(Superseded::new(
+            line,
+            r#"{"slMemory":{"o":[]}}"#,
+            format!(r#"{{"slMemory":{{"o":[{entry}]}}}}"#),
+        ));
+    }
+    for line in [50, 51, 70, 71, 802, 803, 869, 870] {
+        changes.push(Superseded::new(
+            line,
+            "state.options[typeConfig.color].startsWith",
+            "optionColor.startsWith",
+        ));
+    }
+    changes
+}
+
+fn field_2d_changes() -> Vec<Superseded> {
+    let mut changes = Vec::new();
+    changes.extend(no_longer_throws(1180, 46.0));
+    changes.extend(now_drawn(
+        1240,
+        "nearmeoutline",
+        "#FFFFFF",
+        "Ghost:",
+        "/Odometry/Pose3d",
+    ));
+    changes.extend([
+        Superseded::new(
+            1242,
+            r##"["type","ghost"],["options",{"o":[["color","#ffff00"]]}]"##,
+            r#"["type","ghost"],["options",{"o":[]}]"#,
+        ),
+        Superseded::new(1243, r#"["",""]"#, r#"["Ghost:","49px"]"#),
+    ]);
+    changes
+}
+
 fn run_case(id: &str) -> Result<Stats, String> {
-    let records = load(id)?;
+    let changes: Vec<Superseded> = superseded()
+        .into_iter()
+        .filter(|(vector, _)| *vector == id)
+        .flat_map(|(_, changes)| changes)
+        .collect();
+    let records = supersede(load(id)?, &changes).map_err(|e| format!("{id} {e}"))?;
     let mut tally = Tally::new(id, &records, kind_of);
     for (kind, by) in COVERED {
         if records.iter().any(|r| kind_of(r) == kind) {

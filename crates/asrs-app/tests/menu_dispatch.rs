@@ -15,6 +15,9 @@ mod js_json;
 #[path = "support/settle.rs"]
 mod settle;
 
+#[path = "../../asrs-hub/tests/common/superseded.rs"]
+mod superseded;
+
 use std::io::{ErrorKind, Read};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -1353,7 +1356,10 @@ fn restored_layouts(session: &str) -> Vec<(String, Json)> {
 /// What upstream's hub held at the capture `label` and whether the restore before it threw
 /// out of the sidebar, which leaves the page as it was.
 fn recorded_state(session: &str, label: &str) -> (JsValue, bool) {
-    let records = vectors::load(&format!("hub/{session}")).unwrap_or_else(|e| panic!("{e}"));
+    let id = format!("hub/{session}");
+    let records = vectors::load(&id)
+        .and_then(|records| vectors::supersede(records, &superseded::by_771f298d(&id)))
+        .unwrap_or_else(|e| panic!("{e}"));
     let captured = |r: &vectors::Record| r.string("capture").is_some();
     let at = records
         .iter()

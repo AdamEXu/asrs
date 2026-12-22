@@ -29,7 +29,7 @@ use asrs_live::nt4::{NetEvent, Nt4PublisherStatus};
 use asrs_live::rlog::MainCall;
 use asrs_live::{LiveDataSourceStatus, LiveLog, TimerQueue};
 use asrs_log::log::log_key_utils::MERGE_PREFIX;
-use asrs_log::log::robot_state::{AKIT_TIMESTAMP_KEYS, get_enabled_data};
+use asrs_log::log::robot_state::{get_akit_timestamp_key, get_enabled_data};
 use asrs_log::log::{Log, SerializedLog};
 use asrs_log::realm::JsRealm;
 use asrs_log::util::{calc_mock_progress, clamp_value, scale_value};
@@ -2375,11 +2375,7 @@ impl HubModel {
                     p.live_subscribe_mode.as_str() == "low-bandwidth"
                         || p.live_mode.as_str() == "phoenix"
                 });
-            let supports_akit = self.page.log.borrow().field_keys().any(|key| {
-                AKIT_TIMESTAMP_KEYS
-                    .iter()
-                    .any(|k| *key == JsString::from(*k))
-            });
+            let supports_akit = get_akit_timestamp_key(&self.page.log.borrow()).is_some();
             let mut o = JsObject::new();
             o.insert("path", log_path.map_or(JsValue::Null, JsValue::String));
             o.insert("incompleteWarning", JsValue::Bool(incomplete_warning));
