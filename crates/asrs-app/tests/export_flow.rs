@@ -12,6 +12,9 @@ mod js_json;
 #[path = "support/child.rs"]
 mod child;
 
+#[path = "support/export_runs.rs"]
+mod export_runs;
+
 #[path = "support/settle.rs"]
 mod settle;
 
@@ -456,7 +459,7 @@ struct Run {
 }
 
 fn runs() -> Vec<Run> {
-    let records = vectors::load("export/runs").unwrap_or_else(|e| panic!("{e}"));
+    let records = export_runs::load();
     let specs = vectors::workspace_root().join("parity/specs/export");
     let run = |record: &vectors::Record| {
         let value = |key: &str| record.value(key).unwrap_or_else(|_| panic!("{key}"));

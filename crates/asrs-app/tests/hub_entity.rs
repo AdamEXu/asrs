@@ -360,6 +360,14 @@ fn upstream_titles() -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// The `timestampRange` line of each dump of the struct log, as recorded at the pin and as
+/// upstream 6849fe15 (#591) gives it, which leaves out schema records. A pin that includes the
+/// commit makes this obsolete.
+const SCHEMA_RANGE_FIX: [&str; 2] = [
+    r#"{"o":[["timestampRange",[{"n":"3f50624dd2f1a9fc"},{"n":"3feec083126e978d"}]],["timestampZero",{"n":"3f50624dd2f1a9fc"}]]}"#,
+    r#"{"o":[["timestampRange",[{"n":"3f95810624dd2f1a"},{"n":"3feec083126e978d"}]],["timestampZero",{"n":"3f95810624dd2f1a"}]]}"#,
+];
+
 #[test]
 fn sessions_match_the_cli_and_upstream() {
     std::env::set_current_dir(root()).expect("enter the workspace");
@@ -370,6 +378,9 @@ fn sessions_match_the_cli_and_upstream() {
             .expect("hub/entity-sessions"),
     )
     .expect("read hub/entity-sessions");
+    let [recorded, fixed] = SCHEMA_RANGE_FIX;
+    assert_eq!(oracle.lines().filter(|line| *line == recorded).count(), 2);
+    let oracle = oracle.replace(recorded, fixed);
     assert_eq!(
         cli.lines().collect::<Vec<_>>(),
         oracle.lines().collect::<Vec<_>>(),

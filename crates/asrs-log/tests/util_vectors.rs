@@ -46,15 +46,16 @@ mod photon;
 #[allow(dead_code)]
 mod shared;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 mod tabs_console {
     pub const FUNCTIONS: &[(&str, crate::functions::Function)] = &[];
     pub const CALLS: &[(&str, crate::functions::Function)] = &[];
 }
 
-use asrs_parity::vectors::check_fn_vectors;
-use asrs_parity::{FnCase, Request, Response, Value};
+use asrs_parity::vectors::{check_fn_vectors, encoded_match, parse_records, read_text};
+use asrs_parity::{FnCase, Json, Request, Response, Value, diff};
 
 fn dispatch(case: &FnCase<'_>) -> Response {
     match functions::lookup(case.name()).or_else(|| {
@@ -66,6 +67,71 @@ fn dispatch(case: &FnCase<'_>) -> Response {
         Some(f) => f(&case.request.args),
         None => Response::Error(format!("no port of {}", case.name())),
     }
+}
+
+fn value_at<'a>(root: &'a mut Value, path: &[Json]) -> Option<&'a mut Value> {
+    path.iter()
+        .try_fold(root, |value, step| match (value, step) {
+            (Value::Array(items), Json::Number(i)) => items.get_mut(*i as usize),
+            (Value::Object(fields), Json::String(name)) => {
+                fields.iter_mut().find(|(k, _)| k == name).map(|(_, v)| v)
+            }
+            _ => None,
+        })
+}
+
+/// [`check_fn_vectors`] for vectors recorded at the pin, which count `.schema/` records in the
+/// timestamps. Upstream 6849fe15 (#591) does not, and `superseded-6849fe15.jsonl.zst` lists each
+/// value that changes, as `[path, value]`. They are the differences between replays of the
+/// recorded requests by upstream's `Log.ts` before and after that commit. A pin that includes it
+/// makes the file and this function obsolete.
+fn check_with_schema_range_fix(id: &str) {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/superseded-6849fe15.jsonl.zst");
+    let superseded: HashMap<usize, Vec<Json>> =
+        parse_records(&read_text(&path).expect("superseded values"))
+            .expect("superseded values")
+            .iter()
+            .filter(|record| record.string("vector").as_deref() == Some(id))
+            .map(|record| {
+                let line = record.field("line").and_then(Json::as_f64).expect("line");
+                let fixed = record.field("fixed").and_then(Json::as_array);
+                (line as usize, fixed.expect("fixed").to_vec())
+            })
+            .collect();
+    assert!(!superseded.is_empty(), "{id}: no superseded cases");
+
+    let mut compared = 0;
+    check_fn_vectors(id, |case| {
+        let actual = dispatch(case);
+        let line = case.record.line;
+        let Some(changes) = superseded.get(&line) else {
+            return actual;
+        };
+        let recorded = Response::from_record(&case.record.json).expect("checked by the caller");
+        let Response::Ok(mut expected) = recorded.clone() else {
+            panic!("{id} line {line}: superseded case did not return");
+        };
+        for change in changes {
+            let Some([Json::Array(path), fixed]) = change.as_array() else {
+                panic!("{id} line {line}: bad change {}", change.to_compact());
+            };
+            let fixed = Value::from_json(fixed).expect("fixed value");
+            let value = value_at(&mut expected, path)
+                .unwrap_or_else(|| panic!("{id} line {line}: no {}", change.to_compact()));
+            assert_ne!(*value, fixed, "{id} line {line}: {}", change.to_compact());
+            *value = fixed;
+        }
+        let (expected, actual) = (Response::Ok(expected).encode(), actual.encode());
+        assert!(
+            encoded_match(&expected, &actual),
+            "{id} line {line} (superseded by 6849fe15): {}",
+            diff::report_responses(&expected, &actual).unwrap_or_default()
+        );
+        compared += 1;
+        recorded
+    });
+    assert_eq!(compared, superseded.len(), "{id}: superseded cases");
 }
 
 #[test]
@@ -90,17 +156,17 @@ fn log_field_sequences() {
 
 #[test]
 fn log_sequences() {
-    check_fn_vectors("log/core", dispatch);
+    check_with_schema_range_fix("log/core");
 }
 
 #[test]
 fn log_writers() {
-    check_fn_vectors("log/writers", dispatch);
+    check_with_schema_range_fix("log/writers");
 }
 
 #[test]
 fn photon_untyped_fields() {
-    check_fn_vectors("log/photon-untyped", dispatch);
+    check_with_schema_range_fix("log/photon-untyped");
 }
 
 #[test]
@@ -120,7 +186,7 @@ fn log_key_utils() {
 
 #[test]
 fn log_util_sequences() {
-    check_fn_vectors("log/util-run", dispatch);
+    check_with_schema_range_fix("log/util-run");
 }
 
 #[test]

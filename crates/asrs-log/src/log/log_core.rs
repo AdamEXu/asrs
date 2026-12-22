@@ -973,7 +973,8 @@ impl Log {
     }
 
     /// Writes a Raw value. A `.schema/struct:` or `.schema/photonstruct:` key also registers the
-    /// schema and retries every queued structure.
+    /// schema and retries every queued structure. No `.schema/` key counts its timestamps, as of
+    /// upstream 6849fe15 (#591).
     pub fn put_raw(
         &mut self,
         key: &JsString,
@@ -981,8 +982,11 @@ impl Log {
         value: impl Into<RawValue>,
     ) -> Result<(), LogError> {
         let value = value.into();
-        self.put_value(key, timestamp, value.clone())?;
+        let ty = self.register_and_put(key, timestamp, value.clone())?;
         let Some(schema_type) = get_schema_type(key) else {
+            if ty == LoggableType::Raw {
+                self.process_timestamp(key, timestamp);
+            }
             return Ok(());
         };
         let struct_prefix = JsString::from(STRUCT_PREFIX);
