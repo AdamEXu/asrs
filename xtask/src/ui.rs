@@ -7,6 +7,7 @@ use asrs_parity::pixel;
 use asrs_parity::vectors as parity_vectors;
 
 use crate::canvas::{electron_with, platform, read_json, write};
+use crate::ledger::{self, Captures, Ledger, Shot};
 use crate::oracle::{self, Paths};
 use crate::{Result, cargo};
 
@@ -20,10 +21,12 @@ commands:
   ref                 capture the references (scenes/, ref/<scene>@<n>x.{png,json})
   tints [--check]     write parity/vectors/ui/tints-<os>.jsonl.zst from the sampled probes and
                       button backgrounds
-  run                 render the scenes with asrs-ui (example ui_scenes, parity feature) into
+  run [--ledger <file>]
+                      render the scenes with asrs-ui (example ui_scenes, parity feature) into
                       port/ and gate every capture: at most 0.2 % pixelmatch, no blob over 64 px,
                       every opaque probe and background exactly equal, translucent
-                      probes within one level";
+                      probes within one level. With --ledger the captures it lists must fail and
+                      all others pass (see `cargo xtask test help`)";
 
 const PIXEL_MAX_PCT: f64 = 0.2;
 const PIXEL_MAX_BLOB: u64 = 64;
@@ -36,7 +39,10 @@ pub fn run(args: &[String]) -> Result {
     match args.first().map(String::as_str) {
         Some("ref") => reference(&paths),
         Some("tints") => tints(&paths, check),
-        Some("run") => run_port(&paths),
+        Some("run") => {
+            let (ledger, _) = ledger::take_ledger(args)?;
+            run_port(&paths, ledger.as_ref())
+        }
         _ => Err(USAGE.to_owned()),
     }
 }
@@ -193,7 +199,7 @@ fn rgba_of(v: &Json) -> Option<[u8; 4]> {
     Some([c(0)?, c(1)?, c(2)?, c(3)?])
 }
 
-fn run_port(paths: &Paths) -> Result {
+fn run_port(paths: &Paths, ledger: Option<&Ledger>) -> Result {
     let dir = ensure_reference(paths)?;
     let port = dir.join("port");
     if port.exists() {
@@ -224,6 +230,7 @@ fn run_port(paths: &Paths) -> Result {
         return Err(format!("ui_scenes failed ({status})"));
     }
     let mut failed = Vec::new();
+    let mut results = Vec::new();
     eprintln!(
         "{:<22} {:>9} {:>6} {:>4} {:>8} | result",
         "capture", "diff %", "blob", "ch", "samples"
@@ -308,10 +315,22 @@ fn run_port(paths: &Paths) -> Result {
                     format!("FAIL: {}", failures.join("; "))
                 }
             );
+            let shot = Shot::scene(&name, scale.parse().ok());
+            results.push((shot, failures.is_empty()));
             if !failures.is_empty() {
                 failed.push(capture);
             }
         }
+    }
+    if let Some(ledger) = ledger {
+        let captures = Captures {
+            suite: "ui",
+            platform: platform(),
+            results: &results,
+            covers: &|_| true,
+            exists: &|_| false,
+        };
+        return ledger::check_captures(ledger, &captures);
     }
     if failed.is_empty() {
         eprintln!("ui: every capture within its gate");

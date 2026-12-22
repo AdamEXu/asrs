@@ -12,6 +12,7 @@ use asrs_parity::json::{self, Json};
 use asrs_parity::pixel::{self, Rgba};
 
 use crate::app::{Live, Robot};
+use crate::ledger::{self, Captures, Ledger, Shot};
 use crate::oracle::Paths;
 use crate::{Result, app, cargo, gl, workspace_root};
 pub(crate) use gates::TIMELINE_TOLERANCE;
@@ -24,7 +25,7 @@ target/parity/app/<label>) and a port run (`asrs --parity-scenario`, under
 target/parity/port/<label>). Both sides write the same layout: <scenario>/<scale>x-<theme>/
 with run.json and captures/<name>.{png,json} plus canvas and 3D dumps.
 
-  compare <upstream> <port> [--report <dir>]
+  compare <upstream> <port> [--report <dir>] [--ledger <file>]
                   every capture of every variant: ICC to sRGB normalization of upstream
                   captures recorded as display.icc, masks (both records plus parity/masks.json
                   for the run's platform), gate 1 (probed boxes within 1 px), gate 2 (0.2 %
@@ -33,7 +34,8 @@ with run.json and captures/<name>.{png,json} plus canvas and 3D dumps.
                   through asrs_parity::pixel3d) and the colour-patch rule. Every upstream
                   variant also needs a passing colour-patch capture from the same run at the
                   same platform, scale and colour settings, and a variant on one side only
-                  fails. Writes report.html (default target/parity/pixel/report)
+                  fails. Writes report.html (default target/parity/pixel/report). With --ledger the
+                  captures it lists must fail and all others pass (see `cargo xtask test help`)
   port [<scenario>...] [--scale 1|2]... [--theme light|dark]... [--label <label>]
        [--upstream <label>]
                   build asrs with the parity feature and run each scenario headless into
@@ -134,6 +136,7 @@ fn resolve(arg: &str, kind: &str) -> PathBuf {
 }
 
 fn compare_cmd(args: &[String]) -> Result {
+    let (ledger, args) = ledger::take_ledger(args)?;
     let mut positional = Vec::new();
     let mut report_dir = parity_dir().join("pixel/report");
     let mut iter = args.iter();
@@ -149,9 +152,91 @@ fn compare_cmd(args: &[String]) -> Result {
     let [reference, port] = positional[..] else {
         return Err(USAGE.to_owned());
     };
-    let results = compare_roots(&resolve(reference, "app"), &resolve(port, "port"))?;
+    let (reference, port) = (resolve(reference, "app"), resolve(port, "port"));
+    let results = compare_roots(&reference, &port)?;
     let html = report::write(&report_dir, &results)?;
-    summarize(&results, &html)
+    let summary = summarize(&results, &html);
+    match ledger {
+        Some(ledger) if !results.is_empty() => {
+            check_ledger(&ledger, &variants_of(&[&reference, &port])?, &results)
+        }
+        _ => summary,
+    }
+}
+
+/// The variants of runs, by the label `compare_roots` gives their results: platform and
+/// identity.
+fn variants_of(roots: &[&Path]) -> Result<Vec<(String, String, Shot)>> {
+    let mut variants = Vec::new();
+    for root in roots.iter().filter(|r| r.is_dir()) {
+        for dir in variant_dirs(root)? {
+            let run = read_json(&dir.join("run.json"))?;
+            let field = |key: &str| {
+                string(&run, key)
+                    .ok_or_else(|| format!("{}: run.json records no {key}", dir.display()))
+            };
+            let platform = match field("platform")?.as_str() {
+                "darwin" => "macos".to_owned(),
+                "win32" => "windows".to_owned(),
+                other => other.to_owned(),
+            };
+            let scale = run.get("scale").and_then(Json::as_f64);
+            let shot = Shot {
+                scenario: field("scenario")?,
+                scale: scale.map(|s| s as u32),
+                theme: Some(field("theme")?),
+                capture: None,
+            };
+            variants.push((variant_label(root, &dir), platform, shot));
+        }
+    }
+    Ok(variants)
+}
+
+/// What a result compared, from its label: the variant's, then the capture's name.
+fn shot_of(variants: &[(String, String, Shot)], label: &str) -> Option<Shot> {
+    variants.iter().find_map(|(variant, _, shot)| {
+        let capture = match label.strip_prefix(variant.as_str())? {
+            "" => None,
+            rest => Some(rest.strip_prefix(' ')?.to_owned()),
+        };
+        Some(Shot {
+            capture,
+            ..shot.clone()
+        })
+    })
+}
+
+fn check_ledger(
+    ledger: &Ledger,
+    variants: &[(String, String, Shot)],
+    results: &[CaptureResult],
+) -> Result {
+    let platforms: BTreeSet<&str> = variants.iter().map(|(_, p, _)| p.as_str()).collect();
+    let [platform] = platforms.iter().copied().collect::<Vec<_>>()[..] else {
+        return Err(format!(
+            "a ledger needs runs of one platform: {platforms:?}"
+        ));
+    };
+    let results = results
+        .iter()
+        .map(|r| {
+            let shot = shot_of(variants, &r.label);
+            let shot = shot.ok_or_else(|| format!("{}: of no variant", r.label))?;
+            Ok((shot, r.pass()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let scenarios = workspace_root().join("parity/scenarios");
+    ledger::check_captures(
+        ledger,
+        &Captures {
+            suite: "pixel",
+            platform,
+            results: &results,
+            covers: &|shot| variants.iter().any(|(_, _, v)| v.same_variant(shot)),
+            exists: &|shot| scenarios.join(format!("{}.json", shot.scenario)).is_file(),
+        },
+    )
 }
 
 fn summarize(results: &[CaptureResult], html: &Path) -> Result {
@@ -904,6 +989,18 @@ fn colour_patch_hosts(variants: &[PathBuf]) -> Result<Vec<(String, bool, String)
     Ok(hosts)
 }
 
+fn variant_label(root: &Path, variant: &Path) -> String {
+    let rel = variant.strip_prefix(root).expect("variant under its root");
+    if rel.as_os_str().is_empty() {
+        variant
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        rel.display().to_string()
+    }
+}
+
 pub(crate) fn compare_roots(reference: &Path, port: &Path) -> Result<Vec<CaptureResult>> {
     let mut results = Vec::new();
     let variants = variant_dirs(reference)?;
@@ -911,24 +1008,13 @@ pub(crate) fn compare_roots(reference: &Path, port: &Path) -> Result<Vec<Capture
         return Err(format!("{}: no upstream variants", reference.display()));
     }
     let hosts = colour_patch_hosts(&variants)?;
-    let label_of = |root: &Path, variant: &Path| {
-        let rel = variant.strip_prefix(root).expect("variant under its root");
-        if rel.as_os_str().is_empty() {
-            variant
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        } else {
-            rel.display().to_string()
-        }
-    };
     let mut rels = Vec::new();
     for variant in &variants {
         let rel = variant
             .strip_prefix(reference)
             .expect("variant under its root");
         rels.push(rel.to_path_buf());
-        let label = label_of(reference, variant);
+        let label = variant_label(reference, variant);
         let key = colour_key(variant)?;
         let ours: Vec<&(String, bool, String)> = hosts.iter().filter(|h| h.0 == key).collect();
         if ours.is_empty() {
@@ -957,7 +1043,7 @@ pub(crate) fn compare_roots(reference: &Path, port: &Path) -> Result<Vec<Capture
             let rel = variant.strip_prefix(port).expect("variant under its root");
             if !rels.iter().any(|r| r == rel) {
                 results.push(CaptureResult::failed(
-                    label_of(port, &variant),
+                    variant_label(port, &variant),
                     "run by the port only".into(),
                 ));
             }
@@ -1322,6 +1408,68 @@ mod tests {
         fs::write(port.join("files/dialog/console.txt"), "a\nb").unwrap();
         assert!(failed(&port).is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_ledger_names_the_results_of_a_comparison() {
+        let root = std::env::temp_dir().join(format!("asrs-ledger-pixel-{}", std::process::id()));
+        let run = |side: &str, theme: &str| {
+            let dir = root
+                .join(side)
+                .join("hub-empty")
+                .join(format!("2x-{theme}"));
+            fs::create_dir_all(&dir).unwrap();
+            let record = format!(
+                r#"{{"scenario":"hub-empty","platform":"darwin","scale":2,"theme":"{theme}"}}"#
+            );
+            fs::write(dir.join("run.json"), record).unwrap();
+        };
+        run("upstream", "dark");
+        run("upstream", "light");
+        run("port", "light");
+        let variants = variants_of(&[&root.join("upstream"), &root.join("port")]).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        let dir = Path::new("hub-empty");
+        let label = |theme: &str, rest: &str| {
+            format!("{}{rest}", dir.join(format!("2x-{theme}")).display())
+        };
+        let failed = |label| CaptureResult::failed(label, "planted".to_owned());
+        let mut results = vec![
+            failed(label("dark", "")),
+            failed(label("dark", " colour patch")),
+            failed(label("light", " launch")),
+            failed(label("light", " files")),
+        ];
+        let entry = |theme: &str, capture: &str| {
+            format!(
+                "[[capture]]\nunit = \"U\"\nsuite = \"pixel\"\nscenario = \"hub-empty\"\n\
+                 platform = \"macos\"\nscale = 2\ntheme = \"{theme}\"\n{capture}\n"
+            )
+        };
+        let listed = [
+            entry("dark", ""),
+            entry("dark", "capture = \"colour patch\""),
+            entry("light", "capture = \"launch\""),
+        ];
+        let check = |text: &str, results: &[CaptureResult]| {
+            check_ledger(&Ledger::parse(text).unwrap(), &variants, results)
+        };
+        assert!(check(&listed.concat(), &results).is_err());
+        let all = listed.concat() + &entry("light", "capture = \"files\"");
+        assert!(check(&all, &results).is_ok());
+        results[3].error = None;
+        results[3]
+            .outcome
+            .push("files", "planted", true, String::new());
+        assert!(check(&all, &results).is_err());
+        assert!(check(&listed.concat(), &results).is_ok());
+
+        let console = entry("light", "").replace("hub-empty", "console");
+        assert!(check(&(listed.concat() + &console), &results).is_ok());
+        let typo = console.replace("console", "consle");
+        assert!(check(&(listed.concat() + &typo), &results).is_err());
+        assert!(check(&listed.concat(), &[failed("elsewhere".to_owned())]).is_err());
     }
 
     #[test]
