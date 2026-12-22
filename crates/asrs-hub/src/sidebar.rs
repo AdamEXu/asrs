@@ -40,7 +40,9 @@ pub const KNOWN_KEYS: &[&str] = &[
     "ReplayOutputs",
     "SystemStats",
     "PowerDistribution",
+    "Tunables",
     "Tuning",
+    "TunableInputs",
     "NetworkInputs",
     "DashboardInputs",
     "RadioStatus",
@@ -2313,5 +2315,17 @@ fn js_to_string(value: &JsValue) -> JsString {
             text
         }
         _ => js("[object Object]"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunables_tables_sort_with_the_known_keys() {
+        for key in ["Tunables", "Tuning", "TunableInputs", "NetworkInputs"] {
+            assert_eq!(sort_keys(&js(key), &js("Zeta"), true), Ordering::Greater);
+        }
     }
 }

@@ -1,5 +1,7 @@
 //! Port of `src/hub/dataSources/wpilog/WPILOGDecoder.ts`, `WPILOGShared.ts` and
-//! `indexer/wpilogIndexer.c`.
+//! `indexer/wpilogIndexer.c`, with the timestamp range of upstream 6849fe15 (#591).
+
+use std::collections::HashSet;
 
 use asrs_js::string::JsString;
 use asrs_js::string::encoding::TextDecoder;
@@ -348,13 +350,14 @@ fn chunk_size(request: u64) -> u64 {
     ((request + 11) & !7).max(16)
 }
 
-/// Linear memory `[0, bufferIn)` of the emscripten 4.0.12 `-O3` build while `run` walks a
-/// `buffer_size`-byte input. The only data segment holds the sbrk pointer at 1024; dlmalloc's
-/// `_gm_` sits at 1032 and its `mparams` at 1504; the stack below `__heap_base` stays zero
-/// because `run` and `malloc` keep their frames in wasm locals. The heap holds the input chunk,
-/// then the output chunk `run` allocates before its first read. Only the first record can start
-/// below the buffer: a record that does not break ends at `offset + headerLength + dataSize`,
-/// which the unsigned bounds check keeps in `[0, bufferSize]`, so later `realloc`s never matter.
+/// Linear memory `[0, bufferIn)` of the emscripten 4.0.12 `-O3` build at the pinned commit
+/// (before 6849fe15 added constants and a `calloc`) while `run` walks a `buffer_size`-byte
+/// input. The only data segment holds the sbrk pointer at 1024; dlmalloc's `_gm_` sits at 1032
+/// and its `mparams` at 1504; the stack below `__heap_base` stays zero because `run` and
+/// `malloc` keep their frames in wasm locals. The heap holds the input chunk, then the output
+/// chunk `run` allocates before its first read. Only the first record can start below the
+/// buffer: a record that does not break ends at `offset + headerLength + dataSize`, which the
+/// unsigned bounds check keeps in `[0, bufferSize]`, so later `realloc`s never matter.
 fn memory_below_buffer(buffer_size: usize) -> Vec<u8> {
     const PAGE: u64 = 4096;
     const TOP_FOOT_SIZE: u64 = 40;
@@ -431,6 +434,35 @@ impl LinearMemory<'_> {
         }
         Ok(value)
     }
+
+    /// The entry and `isSchemaName` of the start record whose payload is at `offset`, `None` for
+    /// any other control record.
+    ///
+    /// Not modelled: a data size that wraps the offset back can come with a payload that runs past
+    /// the input, where the C reads its heap.
+    fn start_entry(
+        &mut self,
+        offset: i32,
+        data_size: u32,
+    ) -> Result<Option<(u32, bool)>, IndexError> {
+        let size = self.data.len() as i32;
+        if data_size < 17 || size - 9 < offset || self.byte(offset)? != CONTROL_START {
+            return Ok(None);
+        }
+        let entry = self.varint(offset + 1, 4)? as u32;
+        let name_length = self.varint(offset + 5, 4)? as u32;
+        if name_length > data_size - 9 {
+            return Ok(None);
+        }
+        let name_start = offset + 9;
+        let name_end = i64::from(size).min(i64::from(name_start) + i64::from(name_length)) as i32;
+        let name = (name_start..name_end)
+            .map(|i| self.byte(i))
+            .collect::<Result<Vec<u8>, _>>()?;
+        let is_schema =
+            name.starts_with(b".schema/") || name.windows(9).any(|part| part == b"/.schema/");
+        Ok(Some((entry, is_schema)))
+    }
 }
 
 /// The extra-header read at bytes 8..12 runs before any bounds check; for files
@@ -443,6 +475,9 @@ fn extra_header_size(data: &[u8]) -> i32 {
         data.get(11).copied().unwrap_or(0),
     ])
 }
+
+/// Entries below this are looked up by index, since the lookup runs for every record.
+const FAST_SCHEMA_ENTRY_LIMIT: usize = 65_536;
 
 const INITIAL_RECORD_CAPACITY: usize = 10_000;
 
@@ -462,6 +497,8 @@ fn index_with_limit(data: &[u8], record_limit: usize) -> Result<WpilogIndex, Ind
     let mut has_initial_timestamp = false;
     let mut min_timestamp: i64 = 0;
     let mut max_timestamp: i64 = 0;
+    let mut fast_schema_entries = vec![false; FAST_SCHEMA_ENTRY_LIMIT];
+    let mut slow_schema_entries: HashSet<u32> = HashSet::new();
     let mut capacity = INITIAL_RECORD_CAPACITY;
     let mut records: Vec<(u32, u32)> = Vec::with_capacity(capacity);
 
@@ -493,7 +530,23 @@ fn index_with_limit(data: &[u8], record_limit: usize) -> Result<WpilogIndex, Ind
             break;
         }
 
-        if entry != CONTROL_ENTRY {
+        if entry == CONTROL_ENTRY {
+            if let Some((entry, is_schema)) =
+                memory.start_entry(offset + header_length, data_size)?
+            {
+                if let Some(flag) = fast_schema_entries.get_mut(entry as usize) {
+                    *flag = is_schema;
+                } else if is_schema {
+                    slow_schema_entries.insert(entry);
+                } else {
+                    slow_schema_entries.remove(&entry);
+                }
+            }
+        } else if !fast_schema_entries
+            .get(entry as usize)
+            .copied()
+            .unwrap_or_else(|| slow_schema_entries.contains(&entry))
+        {
             if !has_initial_timestamp || timestamp < min_timestamp {
                 min_timestamp = timestamp;
             }
@@ -705,6 +758,95 @@ mod tests {
         assert_eq!(index.records.len(), 3);
         assert_eq!(index.min_timestamp, 40f64 * 1.0e-6);
         assert_eq!(index.max_timestamp, 150f64 * 1.0e-6);
+    }
+
+    fn wide_record(entry: u32, timestamp: u8) -> Vec<u8> {
+        let mut v = vec![0x03];
+        v.extend_from_slice(&entry.to_le_bytes());
+        v.extend_from_slice(&[1, timestamp, 0]);
+        v
+    }
+
+    fn index_range(records: &[Vec<u8>]) -> (f64, f64) {
+        let mut data = header(b"");
+        data.extend(records.concat());
+        let index = index(&data).unwrap();
+        assert_eq!(index.records.len(), records.len());
+        (index.min_timestamp, index.max_timestamp)
+    }
+
+    #[test]
+    fn index_range_excludes_schema_entries() {
+        for entry in [2, 65_535, 65_536, u32::MAX] {
+            let range_with = |name: &str| {
+                index_range(&[
+                    wide_record(entry, 5),
+                    start_record(1, "/Data", "raw", ""),
+                    start_record(entry, name, "structschema", ""),
+                    wide_record(entry, 1),
+                    wide_record(1, 40),
+                    wide_record(1, 50),
+                    wide_record(entry, 200),
+                ])
+            };
+            for name in [
+                ".schema/",
+                ".schema/struct:A",
+                "/.schema/struct:A",
+                "NT:/.schema/proto:a.proto",
+                "a/b.schema/.schema/",
+            ] {
+                assert_eq!(range_with(name), (5.0 * 1.0e-6, 50.0 * 1.0e-6), "{name}");
+            }
+            for name in ["", ".schema", "/.schema", "/x.schema/a", "NT:.schema/a"] {
+                assert_eq!(range_with(name), (1.0e-6, 200.0 * 1.0e-6), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn index_range_follows_the_latest_start_record() {
+        for entry in [2u32, 65_536] {
+            let mut finish = vec![CONTROL_FINISH];
+            finish.extend_from_slice(&entry.to_le_bytes());
+            assert_eq!(
+                index_range(&[
+                    start_record(entry, "/.schema/struct:A", "structschema", ""),
+                    wide_record(entry, 1),
+                    record(0, 2, &finish),
+                    wide_record(entry, 3),
+                    start_record(entry, "/Data", "raw", ""),
+                    wide_record(entry, 40),
+                    start_record(entry, "/.schema/struct:A", "structschema", ""),
+                    wide_record(entry, 200),
+                ]),
+                (40.0 * 1.0e-6, 40.0 * 1.0e-6)
+            );
+        }
+    }
+
+    #[test]
+    fn index_range_of_only_schema_records_is_zero() {
+        assert_eq!(
+            index_range(&[
+                start_record(2, "/.schema/struct:A", "structschema", ""),
+                wide_record(2, 9),
+            ]),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn index_ignores_a_schema_name_longer_than_its_record() {
+        let mut start = start_record(2, "/.schema/struct:A", "structschema", "");
+        let name_length = start.len() - 6 - 9;
+        for (length, min) in [(name_length, 40.0), (name_length + 1, 1.0)] {
+            start[11..15].copy_from_slice(&(length as u32).to_le_bytes());
+            assert_eq!(
+                index_range(&[start.clone(), wide_record(2, 1), wide_record(1, 40)]),
+                (min * 1.0e-6, 40.0 * 1.0e-6)
+            );
+        }
     }
 
     #[test]

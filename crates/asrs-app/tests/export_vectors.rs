@@ -30,6 +30,9 @@ mod log_field;
 #[allow(dead_code)]
 mod log_run;
 
+#[path = "support/export_runs.rs"]
+mod export_runs;
+
 use asrs_formats::export::{ExportError, ExportOptions, Format, Sampling, export};
 use asrs_js::string::JsString;
 use asrs_js::value::JsValue;
@@ -81,7 +84,7 @@ fn open(file: &str) -> Session {
 
 #[test]
 fn export_runs() {
-    let records = vectors::load("export/runs").unwrap_or_else(|e| panic!("{e}"));
+    let records = export_runs::load();
     let mut opened: Option<(String, Session)> = None;
     let (mut written, mut rejected, mut rejected_after_progress, mut values) = (0, 0, 0, 0);
     for record in &records {
