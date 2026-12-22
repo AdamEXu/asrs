@@ -20,7 +20,7 @@ const EMSCRIPTEN_VERSION: &str = "const EMSCRIPTEN_VERSION = ";
 const USAGE: &str = "usage: cargo xtask pin [--check | --github-env]
 
 Prints the pin in parity/pin.toml. --check fails unless upstream's files at the pinned commit give
-the same versions. --github-env adds UPSTREAM_COMMIT, UPSTREAM_VERSION, UPSTREAM_ELECTRON and
+the same versions and reference/AdvantageScope is an unmodified checkout of it. --github-env adds UPSTREAM_COMMIT, UPSTREAM_VERSION, UPSTREAM_ELECTRON and
 UPSTREAM_EMSDK to the file $GITHUB_ENV names, for the later steps of a CI job.";
 
 const REPIN_USAGE: &str = "usage: cargo xtask oracle repin <commit> [--dry-run]";
@@ -216,7 +216,7 @@ fn check(root: &Path, pin: &Pin) -> Result {
             pin.version
         ));
     }
-    Ok(())
+    check_checkout(&root.join(REFERENCE), &pin.commit)
 }
 
 pub(crate) fn repin(args: &[String]) -> Result {
@@ -599,6 +599,27 @@ mod tests {
         let other = scratch.upstream("1.0.0", "39.2.7", "4.0.12");
         let error = check(&scratch.0, &other).unwrap_err();
         assert!(error.contains("asrs-model was built with"), "{error}");
+    }
+
+    #[test]
+    fn check_finds_a_reference_that_is_not_at_the_pin() {
+        let scratch = Scratch::new("check-reference");
+        let pin = scratch.upstream(build_constants::VERSION, "39.2.7", "4.0.12");
+        check(&scratch.0, &pin).unwrap();
+
+        scratch.write("reference/AdvantageScope/package.json", "edited");
+        let error = check(&scratch.0, &pin).unwrap_err();
+        assert!(error.contains("local modifications"), "{error}");
+
+        let other = scratch.commit(&[("package.json", "{}")]);
+        let error = check(&scratch.0, &pin).unwrap_err();
+        assert!(error.contains(&format!("is at {other}")), "{error}");
+
+        let main = Scratch::new("check-main");
+        let pin = main.upstream(build_constants::VERSION, "39.2.7", "4.0.12");
+        let step = linked_worktree(&main, "check-step");
+        let error = check(&step.0, &pin).unwrap_err();
+        assert!(error.contains("no upstream checkout at"), "{error}");
     }
 
     #[test]
