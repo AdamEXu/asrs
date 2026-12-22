@@ -82,6 +82,22 @@ pub(crate) fn install(
     link(&shared.upstream, &paths.upstream)
 }
 
+/// A worktree's own record says nothing about a rebuild of the install it links to that is still
+/// running or has failed.
+pub(crate) fn check_linked(paths: &Paths) -> Result {
+    let Ok(target) = fs::read_link(&paths.upstream) else {
+        return Ok(());
+    };
+    let record = target.with_file_name("install.json");
+    if record.is_file() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} is missing, so the shared oracle is incomplete; if no other worktree is setting it up, run `cargo xtask oracle setup`",
+        record.display()
+    ))
+}
+
 fn is_complete(shared: &Paths) -> bool {
     oracle::installed(shared).is_ok()
         && shared.electron().is_ok_and(|e| e.is_file())
@@ -296,6 +312,38 @@ mod install_tests {
         )
         .unwrap();
         assert!(!is_complete(&shared));
+    }
+
+    #[test]
+    fn worktrees_refuse_a_shared_install_that_is_being_rebuilt() {
+        let scratch = Scratch::new("rebuilding");
+        let (a, b) = (scratch.checkout("a"), scratch.checkout("b"));
+        for paths in [&a, &b] {
+            install(paths, &scratch.pin(), false, "build", fake_build).unwrap();
+            oracle::write_install(paths, "build").unwrap();
+            assert!(oracle::installed(paths).is_ok());
+        }
+        install(&a, &scratch.pin(), true, "build", |shared| {
+            fs::remove_file(&shared.install).unwrap();
+            let error = oracle::installed(&b).err().unwrap();
+            assert!(error.contains("incomplete"), "{error}");
+            fake_build(shared)
+        })
+        .unwrap();
+        assert!(oracle::installed(&b).is_ok());
+    }
+
+    #[test]
+    fn a_refused_build_leaves_the_install_usable() {
+        let scratch = Scratch::new("refused");
+        let paths = scratch.checkout("a");
+        install(&paths, &scratch.pin(), false, "build", fake_build).unwrap();
+        oracle::write_install(&paths, "build").unwrap();
+        let refused = install(&paths, &scratch.pin(), true, "build", |_| {
+            Err("bad reference".to_owned())
+        });
+        assert!(refused.is_err());
+        assert!(oracle::installed(&paths).is_ok());
     }
 
     #[test]

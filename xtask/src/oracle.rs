@@ -291,7 +291,6 @@ fn setup_command(paths: &Paths, args: &[String]) -> Result {
         Some(file) => pack::install_upstream(paths, file, force),
         None => build_upstream(paths, force),
     };
-    let _ = fs::remove_file(&paths.install);
     match shared {
         Some(dir) => oracle_home::install(paths, &dir, force, source, install_upstream)?,
         None => install_upstream(paths)?,
@@ -442,6 +441,7 @@ pub(crate) fn install_electron(paths: &Paths, force: bool) -> Result {
 /// Harness install, build and self checks shared by both setup paths. The install record is
 /// written last, so an interrupted setup leaves none behind.
 fn finish_setup(paths: &Paths, force: bool, source: &str) -> Result {
+    let _ = fs::remove_file(&paths.install);
     fs::create_dir_all(&paths.harness).map_err(|e| e.to_string())?;
     for file in ["package.json", "package-lock.json"] {
         fs::copy(paths.oracle_src.join(file), paths.harness.join(file))
@@ -507,6 +507,7 @@ pub(crate) fn installed(paths: &Paths) -> Result<Install> {
             "the installed oracle is upstream {commit:?} with Electron {electron:?}, but xtask pins {UPSTREAM_COMMIT} with Electron {ELECTRON_VERSION}; rerun `cargo xtask oracle setup`"
         ));
     }
+    oracle_home::check_linked(paths)?;
     Ok(Install {
         upstream_commit: commit,
         upstream_version: field("upstreamVersion"),
