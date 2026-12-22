@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::hash::Hash;
 
 use asrs_js::math::{self, int};
-use asrs_js::number;
+use asrs_js::number::{self, IntlOptions};
 use asrs_js::string::{self, JsString};
 use asrs_js::value::JsValue;
 use asrs_js::{json, regex, time};
@@ -279,6 +279,27 @@ pub fn calc_axis_step_size(data_range: [f64; 2], pixel_range: f64, step_size_tar
     round_base * multiplier
 }
 
+/// `calcAxisFractionDigits`, which the pinned source lacks: upstream added it in 52326bed to
+/// stop duplicate axis labels when zoomed in.
+pub fn calc_axis_fraction_digits(step_size: f64) -> f64 {
+    if !step_size.is_finite() || step_size <= 0.0 {
+        return 3.0;
+    }
+    clamp_value(-math::floor(math::log10(step_size)), 0.0, 20.0)
+}
+
+/// `value.toLocaleString(undefined, { useGrouping: false, maximumFractionDigits })`.
+pub fn format_axis_number(value: f64, fraction_digits: f64) -> String {
+    number::intl_format(
+        value,
+        IntlOptions {
+            max_fraction: fraction_digits as u32,
+            grouping: false,
+            ..IntlOptions::default()
+        },
+    )
+}
+
 /// `getSpiralIndex`, the stackoverflow ring-index formula upstream uses to
 /// scatter graph colors.
 pub fn get_spiral_index(x: f64, y: f64) -> f64 {
@@ -306,5 +327,30 @@ pub fn get_spiral_index(x: f64, y: f64) -> f64 {
         let off3 = a - y;
         let off4 = x - (-a);
         off1 + off2 + off3 + off4 + interior_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_fraction_digits_follow_the_step() {
+        for (step, digits) in [
+            (200.0, 0.0),
+            (1.0, 0.0),
+            (0.5, 1.0),
+            (0.1, 1.0),
+            (0.02, 2.0),
+            (0.001, 3.0),
+            (5e-7, 7.0),
+            (1e-30, 20.0),
+            (0.0, 3.0),
+            (-1.0, 3.0),
+            (f64::NAN, 3.0),
+            (f64::INFINITY, 3.0),
+        ] {
+            assert_eq!(calc_axis_fraction_digits(step), digits, "{step}");
+        }
     }
 }
