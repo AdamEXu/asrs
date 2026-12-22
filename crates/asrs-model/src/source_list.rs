@@ -1435,26 +1435,19 @@ impl SourceList {
             }
         } else {
             let option = state.option(&type_config.color)?;
-            let option = match &option {
-                JsValue::String(option) => option,
-                JsValue::Undefined => {
-                    return Err(SourceListError::type_error("undefined", "startsWith"));
-                }
+            let chosen = match &option {
+                JsValue::String(option) => (option.units().first() == Some(&(b'#' as u16)))
+                    .then(|| option.to_string_lossy()),
+                JsValue::Undefined => None,
                 JsValue::Null => return Err(SourceListError::type_error("null", "startsWith")),
                 _ => {
                     return Err(SourceListError::Thrown(
-                        "TypeError: state.options[typeConfig.color].startsWith is not a function"
-                            .to_owned(),
+                        "TypeError: optionColor.startsWith is not a function".to_owned(),
                     ));
                 }
             };
-            if option.units().first() == Some(&(b'#' as u16)) {
-                option.to_string_lossy()
-            } else if env.dark {
-                "#ffffff".to_owned()
-            } else {
-                "#000000".to_owned()
-            }
+            let fallback = if env.dark { "#ffffff" } else { "#000000" };
+            chosen.unwrap_or_else(|| fallback.to_owned())
         };
         let color = ensure_theme_contrast(&color, env.dark);
 
