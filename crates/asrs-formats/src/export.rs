@@ -10,7 +10,7 @@ use asrs_js::string::JsString;
 use asrs_js::value::{JsObject, JsValue};
 use asrs_log::log::log_key_utils::filter_field_by_prefixes;
 use asrs_log::log::log_util::get_log_value_text_at;
-use asrs_log::log::robot_state::AKIT_TIMESTAMP_KEYS;
+use asrs_log::log::robot_state::get_akit_timestamp_key;
 use asrs_log::log::{Log, LogFieldTree, LogValueSetAny, LoggableType};
 use asrs_log::realm::ObjectPrototype;
 use asrs_log::util::{clean_float, upper_bound};
@@ -154,23 +154,13 @@ pub fn sample_timestamps(
             Ok(Some(timestamps))
         }
         Sampling::Akit => {
-            let key = log
-                .get_field_keys()
-                .into_iter()
-                .find(is_akit_timestamp_key)
-                .ok_or(ExportError::Rejected)?;
+            let key = get_akit_timestamp_key(log).ok_or(ExportError::Rejected)?;
             log.get_number(&key, f64::NEG_INFINITY, f64::INFINITY, None, None)
                 .map(|set| Some(set.timestamps))
                 .ok_or(ExportError::Rejected)
         }
         Sampling::Changes => Ok(None),
     }
-}
-
-fn is_akit_timestamp_key(key: &JsString) -> bool {
-    AKIT_TIMESTAMP_KEYS
-        .iter()
-        .any(|&kit| key == &JsString::from(kit))
 }
 
 /// `getLogValueText(value, fieldType).replaceAll(",", ";")`, where `index` is the sample or `None`
@@ -432,6 +422,25 @@ mod tests {
         };
         select_fields(&log, &options)
             .map(|fields| fields.iter().map(JsString::to_string_lossy).collect())
+    }
+
+    #[test]
+    fn akit_sampling_uses_a_merged_logs_timestamps() {
+        let mut log = Log::new(true);
+        for key in ["/Log1/NT:/AdvantageKit/Timestamp", "/Log0/Timestamp"] {
+            let start = f64::from(u8::from(key.starts_with("/Log1"))) * 10.0;
+            for t in [start, start + 1.0] {
+                log.put_number(&JsString::from(key), t, t).unwrap();
+            }
+        }
+        let options = ExportOptions {
+            format: Format::CsvTable,
+            sampling: Sampling::Akit,
+            sampling_period: 20.0,
+            prefixes: JsString::new(),
+            include_generated: true,
+        };
+        assert_eq!(sample_timestamps(&log, &options), Ok(Some(vec![0.0, 1.0])));
     }
 
     // Expectations recorded from upstream's getFieldTree and processTree, one fresh realm per case.

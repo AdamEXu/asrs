@@ -666,7 +666,11 @@ impl HistoricalDataSource {
             MATCH_TYPE_KEYS,
             MATCH_NUMBER_KEYS,
         ] {
-            request_fields.extend(group.iter().map(|k| JsString::from(*k)));
+            request_fields.extend(
+                group
+                    .iter()
+                    .map(|k| apply_key_prefix(&self.key_prefix, &JsString::from(*k))),
+            );
         }
 
         let initial: Vec<(JsString, JsString)> = request_fields
@@ -804,6 +808,7 @@ mod tests {
     struct Recorder {
         log: Vec<String>,
         intervals: Vec<String>,
+        active: Vec<JsString>,
     }
 
     impl SourceHost for Recorder {
@@ -838,7 +843,7 @@ mod tests {
             self.log.push("terminate".into());
         }
         fn active_fields(&mut self) -> Vec<JsString> {
-            Vec::new()
+            self.active.clone()
         }
         fn event(&mut self, event: SourceEvent) {
             if let SourceEvent::Status {
@@ -994,6 +999,63 @@ mod tests {
                 "/Data",
                 "/DriverStation/Enabled",
                 "/Other"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_merged_log_requests_the_shared_keys_under_its_prefix() {
+        let (mut log, mut realm) = (
+            Log::new(true),
+            JsRealm::new(Box::new(SetRng::new(vec![0.5]))),
+        );
+        log.create_blank_field(&JsString::from("/Timestamp"), LoggableType::Number);
+        let mut host = Recorder {
+            active: vec![JsString::from("/Log1/Active")],
+            ..Recorder::default()
+        };
+        let mut source = HistoricalDataSource::new(&mut realm);
+        let mut cx = PageContext {
+            log: &mut log,
+            realm: &mut realm,
+            host: &mut host,
+        };
+        source.open_file(
+            &JsString::from("a.wpilog"),
+            &JsString::from("/Log1"),
+            &mut cx,
+        );
+        let data = reply(&source, vec![Some(Arc::from(&b"x"[..]))], None);
+        source.handle_main_message(&data, &mut cx);
+        let mut worker_log = Log::new(true);
+        for key in [
+            "/Timestamp",
+            "/DriverStation/Enabled",
+            "NT:/AdvantageKit/Timestamp",
+            "/Active",
+            "/Other",
+        ] {
+            worker_log.create_blank_field(&JsString::from(key), LoggableType::Raw);
+        }
+        let initial = Response::Initial {
+            log: Box::new(worker_log.to_serialized()),
+            is_partial: true,
+        };
+        let uuid = source.uuid().to_owned();
+        source.worker_message(&uuid, initial, &mut cx).unwrap();
+        source.fire_interval(&uuid, &mut cx);
+        let loading: Vec<String> = source
+            .get_loading_fields()
+            .iter()
+            .map(|k| k.to_string_lossy())
+            .collect();
+        assert_eq!(
+            loading,
+            [
+                "/Log1/Active",
+                "/Log1/DriverStation/Enabled",
+                "/Log1/Timestamp",
+                "/Log1/NT:/AdvantageKit/Timestamp",
             ]
         );
     }

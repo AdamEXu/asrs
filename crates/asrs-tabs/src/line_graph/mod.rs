@@ -7,6 +7,7 @@ mod axis;
 mod command;
 mod renderer;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use asrs_js::math;
@@ -17,7 +18,9 @@ use asrs_js::time::{Rng, create_uuid};
 use asrs_js::value::{JsObject, JsValue, ToJs};
 use asrs_log::line_graph_filter::LineGraphFilter;
 use asrs_log::log::log_util::get_log_value_text;
-use asrs_log::log::robot_state::{AKIT_TIMESTAMP_KEYS, RobotMode, get_robot_state_ranges};
+use asrs_log::log::robot_state::{
+    RobotMode, child_log_keys, get_akit_timestamp_key_for_field, get_robot_state_ranges,
+};
 use asrs_log::log::{Log, LogValueSet, LogValueSetAny};
 use asrs_log::units::{self, UnitConfig};
 use asrs_log::util::{clamp_value, lower_bound, scale_value_clamped, upper_bound};
@@ -634,11 +637,7 @@ impl LineGraphController {
 
         let (left_fields, left_data, right_fields, right_data, discrete_fields, alerts) = {
             let log = cx.tab_log();
-            let akit_timestamps = log
-                .field_keys()
-                .find(|key| AKIT_TIMESTAMP_KEYS.iter().any(|k| str_is(key, k)))
-                .and_then(|key| log.get_number(key, f64::NEG_INFINITY, f64::INFINITY, None, None))
-                .map(|data| data.timestamps);
+            let mut akit = AkitTimestamps::new(&log);
             let (left_fields, left_data) = add_numeric(
                 &log,
                 self.left_list
@@ -648,7 +647,7 @@ impl LineGraphController {
                 &mut self.left_cache,
                 dark,
                 time_range,
-                akit_timestamps.as_deref(),
+                &mut akit,
             )?;
             let (right_fields, right_data) = add_numeric(
                 &log,
@@ -659,7 +658,7 @@ impl LineGraphController {
                 &mut self.right_cache,
                 dark,
                 time_range,
-                akit_timestamps.as_deref(),
+                &mut akit,
             )?;
             let mut discrete_fields = Vec::new();
             if truthy(&self.show_robot_mode) {
@@ -739,6 +738,35 @@ fn neighbor_sums(values: &[JsValue]) -> Result<Vec<f64>, JsError> {
         .collect()
 }
 
+/// The AdvantageKit timestamps of each log the drawn fields are in, read once per command.
+struct AkitTimestamps<'a> {
+    log: &'a Log,
+    child_log_keys: Vec<&'a JsString>,
+    by_key: HashMap<JsString, Option<Vec<f64>>>,
+}
+
+impl<'a> AkitTimestamps<'a> {
+    fn new(log: &'a Log) -> Self {
+        AkitTimestamps {
+            log,
+            child_log_keys: child_log_keys(log),
+            by_key: HashMap::new(),
+        }
+    }
+
+    fn for_field(&mut self, field: &JsString) -> Option<&[f64]> {
+        let key = get_akit_timestamp_key_for_field(self.log, field, &self.child_log_keys)?;
+        self.by_key
+            .entry(key)
+            .or_insert_with_key(|key| {
+                self.log
+                    .get_number(key, f64::NEG_INFINITY, f64::INFINITY, None, None)
+                    .map(|data| data.timestamps)
+            })
+            .as_deref()
+    }
+}
+
 /// `addNumeric` for one axis: the visible fields' commands and the data range.
 fn add_numeric(
     log: &Log,
@@ -747,7 +775,7 @@ fn add_numeric(
     cache: &mut PreviewCache,
     dark: bool,
     time_range: [f64; 2],
-    akit_timestamps: Option<&[f64]>,
+    akit: &mut AkitTimestamps<'_>,
 ) -> Result<(Vec<NumericField>, [f64; 2]), JsError> {
     let options = settings.unit_conversion.options()?;
     let target = auto_target(log, source, options, false);
@@ -798,12 +826,14 @@ fn add_numeric(
             _ => None,
         };
 
-        if let Some(akit) = akit_timestamps
+        if !data.timestamps.is_empty()
             && (!str_is(&item.item_type, "stepped") || !settings.filter.is_none())
+            && let Some(akit) = akit.for_field(&item.log_key)
+            && !akit.is_empty()
         {
             let mut resampled_foreign = Vec::new();
-            let first = data.timestamps.first().copied().unwrap_or(f64::NAN);
-            let last = data.timestamps.last().copied().unwrap_or(f64::NAN);
+            let first = data.timestamps[0];
+            let last = data.timestamps[data.timestamps.len() - 1];
             let mut resampled = LogValueSet::<f64>::default();
             let mut source_index = 0;
             let mut akit_index = lower_bound(akit, first, 0);
