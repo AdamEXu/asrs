@@ -1182,6 +1182,8 @@ fn compare(spec: &Path, id: &str) -> Result<usize, String> {
         ));
     }
     let records = vectors::load(id)?;
+    let texts = records.iter().map(|r| r.text.clone()).collect();
+    let texts = live_support::with_akit_tunables(id, texts);
     for (i, record) in records.iter().enumerate() {
         let emit = emitted.get(i).ok_or_else(|| {
             format!(
@@ -1191,11 +1193,11 @@ fn compare(spec: &Path, id: &str) -> Result<usize, String> {
         })?;
         let emit = match emit {
             Emit::Record(values) => values,
-            Emit::Trace(line) if *line == record.text => continue,
+            Emit::Trace(line) if *line == texts[i] => continue,
             Emit::Trace(line) => {
                 return Err(format!(
                     "line {}: upstream {} but the port's network saw {line}",
-                    record.line, record.text
+                    record.line, texts[i]
                 ));
             }
         };

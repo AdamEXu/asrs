@@ -40,7 +40,15 @@ use crate::timers::{TimerId, TimerQueue};
 pub const WPILOG_PREFIX: &str = "NT:";
 pub const DS_PREFIX: &str = "DS:";
 pub const AKIT_PREFIX: &str = "/AdvantageKit";
-pub const AKIT_TUNING_PREFIX: &str = "/Tuning";
+pub const AKIT_TUNING_PREFIXES: [&str; 2] = ["/Tunables", "/Tuning"];
+pub const SCHEMA_PREFIX: &str = "/.schema";
+
+/// `isAkitTuningKey`.
+pub fn is_akit_tuning_key(key: &JsString) -> bool {
+    AKIT_TUNING_PREFIXES
+        .iter()
+        .any(|prefix| *key == js(prefix) || key.starts_with(&js(&format!("{prefix}/")), None))
+}
 
 /// `NT4Mode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,7 +266,12 @@ impl Nt4Source {
                 .and_then(|p| p.live_subscribe_mode.as_ref())
                 .is_some_and(|mode| *mode == js("logging"));
             let patterns = match self.inner.mode {
-                Nt4Mode::AdvantageKit => vec![js("/AdvantageKit/"), js("/Tuning/")],
+                Nt4Mode::AdvantageKit => vec![
+                    js("/AdvantageKit/"),
+                    js("/Tunables/"),
+                    js("/Tuning/"),
+                    js("/.schema/"),
+                ],
                 _ => vec![js("")],
             };
             if logging {
@@ -368,9 +381,12 @@ impl Nt4Source {
                         continue;
                     };
                     if self.inner.mode == Nt4Mode::AdvantageKit {
-                        if subscribe_key.starts_with(&js(AKIT_TUNING_PREFIX), None) {
+                        let schema = subscribe_key.starts_with(&js(SCHEMA_PREFIX), None);
+                        let tuning = is_akit_tuning_key(subscribe_key);
+                        if schema || tuning {
                             add(subscribe_key.clone());
-                        } else {
+                        }
+                        if !tuning {
                             let mut field = js(AKIT_PREFIX);
                             field.push_str(subscribe_key);
                             add(field);
@@ -770,10 +786,7 @@ impl Nt4Tuner {
     pub fn has_tunable_fields(&self, window_log: &Log) -> bool {
         match self.mode {
             Nt4Mode::Default => true,
-            Nt4Mode::AdvantageKit => window_log
-                .get_field_keys()
-                .iter()
-                .any(|key| key.starts_with(&js(AKIT_TUNING_PREFIX), None)),
+            Nt4Mode::AdvantageKit => window_log.get_field_keys().iter().any(is_akit_tuning_key),
             Nt4Mode::Systemcore | Nt4Mode::DriverStation => false,
         }
     }
@@ -865,7 +878,7 @@ impl Nt4Tuner {
     /// `getRemoteKey`.
     fn remote_key(&self, key: &JsString) -> JsString {
         if self.mode == Nt4Mode::AdvantageKit {
-            if key.starts_with(&js(AKIT_TUNING_PREFIX), None) {
+            if is_akit_tuning_key(key) {
                 key.clone()
             } else {
                 let mut remote = js(AKIT_PREFIX);
@@ -906,8 +919,32 @@ mod tests {
         assert!(!tuner(Nt4Mode::Systemcore).has_tunable_fields(&log));
         assert!(!tuner(Nt4Mode::DriverStation).has_tunable_fields(&log));
         log.create_blank_field(&js("/TuningX"), LoggableType::Empty);
-        assert!(tuner(Nt4Mode::AdvantageKit).has_tunable_fields(&log));
-        assert!(!tuner(Nt4Mode::DriverStation).has_tunable_fields(&log));
+        log.create_blank_field(&js("/TunablesX/y"), LoggableType::Number);
+        assert!(!tuner(Nt4Mode::AdvantageKit).has_tunable_fields(&log));
         assert!(tuner(Nt4Mode::Default).has_tunable_fields(&Log::new(true)));
+        for key in ["/Tuning", "/Tuning/kP", "/Tunables", "/Tunables/kP"] {
+            let mut log = Log::new(true);
+            log.create_blank_field(&js(key), LoggableType::Empty);
+            assert!(tuner(Nt4Mode::AdvantageKit).has_tunable_fields(&log));
+            assert!(!tuner(Nt4Mode::DriverStation).has_tunable_fields(&log));
+        }
+    }
+
+    #[test]
+    fn advantagekit_tunes_only_the_tuning_tables() {
+        let tuner = tuner(Nt4Mode::AdvantageKit);
+        for (key, remote) in [
+            ("/Tunables", "/Tunables"),
+            ("/Tunables/kP", "/Tunables/kP"),
+            ("/Tuning/kP", "/Tuning/kP"),
+            ("/TunablesX/kP", "/AdvantageKit/TunablesX/kP"),
+            ("/TuningX", "/AdvantageKit/TuningX"),
+            ("/TunableInputs/kP", "/AdvantageKit/TunableInputs/kP"),
+        ] {
+            let mut log = Log::new(true);
+            log.create_blank_field(&js(key), LoggableType::Number);
+            assert_eq!(tuner.remote_key(&js(key)), js(remote));
+            assert_eq!(tuner.is_tunable(&log, &js(key)), key == remote, "{key}");
+        }
     }
 }

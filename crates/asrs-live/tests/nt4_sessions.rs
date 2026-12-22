@@ -382,3 +382,118 @@ fn a_wrong_published_sample_is_caught() {
     let error = replay(&id, &session).unwrap_err();
     assert!(error.contains("differs"), "{error}");
 }
+
+fn akit_tunables_session(mode: &str) -> Vec<Json> {
+    let session = Session::parse(&format!(
+        r#"{{
+            "protocol": "nt4", "seed": 1, "endMs": 2000,
+            "client": {{
+                "source": "nt4", "mode": "akit", "address": "10.0.0.2",
+                "prefs": {{ "liveSubscribeMode": "{mode}" }},
+                "tabs": ["/Arm", "/TuningX"], "sidebar": ["/Tunables/kP", "/Tuning/kI"]
+            }},
+            "server": {{ "topics": [
+                {{ "name": "/AdvantageKit/Timestamp", "type": "int", "value": 0 }},
+                {{ "name": "/AdvantageKit/Arm/Pair", "type": "struct:Pair", "value": "000000000000f03f00000000000004c0" }},
+                {{ "name": "/AdvantageKit/TuningX/y", "type": "double", "value": 1 }},
+                {{ "name": "/.schema/struct:Pair", "type": "structschema", "value": "646f75626c6520613b646f75626c652062" }},
+                {{ "name": "/Tunables/kP", "type": "double", "value": 0.1 }},
+                {{ "name": "/Tuning/kI", "type": "double", "value": 0.2 }},
+                {{ "name": "/Other/ignored", "type": "double", "value": 8 }}
+            ] }},
+            "steps": [
+                {{ "t": 0, "client": ["connect"] }},
+                {{ "t": 1500, "client": ["tune", "/Tunables/kP", 3.25] }}
+            ]
+        }}"#
+    ))
+    .expect("session");
+    support::run(&session, |env| {
+        Box::new(nt4_drivers::SourceDriver::new(&session, env))
+    })
+    .expect("a trace")
+    .iter()
+    .map(|line| asrs_parity::json::parse(line).expect("a trace line"))
+    .collect()
+}
+
+/// The `key` parameter of every `method` message the client sent.
+fn sent_params(trace: &[Json], method: &str, key: &str) -> Vec<String> {
+    trace
+        .iter()
+        .filter(|line| {
+            line.get("ev")
+                .and_then(Json::as_str)
+                .is_some_and(|ev| ev.eq_str("ws-send"))
+        })
+        .filter_map(|line| line.get("v").and_then(Json::as_str))
+        .flat_map(|text| {
+            let messages = asrs_parity::json::parse(&text.to_string_lossy()).expect("messages");
+            messages.as_array().expect("a list").to_vec()
+        })
+        .filter(|message| {
+            message
+                .get("method")
+                .and_then(Json::as_str)
+                .is_some_and(|m| m.eq_str(method))
+        })
+        .map(|message| {
+            let params = message.get("params").expect("params");
+            params.get(key).expect("the parameter").to_compact()
+        })
+        .collect()
+}
+
+fn final_keys(trace: &[Json]) -> String {
+    let log = trace.last().and_then(|line| line.get("v")).expect("a dump");
+    log.to_compact()
+}
+
+#[test]
+fn akit_logging_reads_the_tunables_table_and_the_root_schemas() {
+    let trace = akit_tunables_session("logging");
+    assert_eq!(
+        sent_params(&trace, "subscribe", "topics"),
+        [r#"["/AdvantageKit/","/Tunables/","/Tuning/","/.schema/"]"#]
+    );
+    assert_eq!(
+        sent_params(&trace, "publish", "name"),
+        [r#""/Tunables/kP""#]
+    );
+    let keys = final_keys(&trace);
+    assert!(
+        keys.contains(
+            r#"["keys",["/Timestamp","/Arm/Pair","/TuningX/y","/.schema/struct:Pair","/Tunables/kP","/Tuning/kI","/Arm/Pair/a","/Arm/Pair/b"]]"#
+        ),
+        "{}",
+        &keys[..keys.len().min(400)]
+    );
+}
+
+#[test]
+fn akit_low_bandwidth_subscribes_to_tunables_and_both_schema_tables() {
+    let trace = akit_tunables_session("low-bandwidth");
+    assert_eq!(
+        sent_params(&trace, "subscribe", "topics"),
+        [
+            r#"["/AdvantageKit/","/Tunables/","/Tuning/","/.schema/"]"#,
+            r#"["/.schema"]"#,
+            r#"["/AdvantageKit/.schema"]"#,
+            r#"["/AdvantageKit/Timestamp"]"#,
+            r#"["/AdvantageKit/Arm"]"#,
+            r#"["/AdvantageKit/TuningX"]"#,
+            r#"["/Tunables/kP"]"#,
+            r#"["/Tuning/kI"]"#,
+        ]
+    );
+    assert_eq!(
+        sent_params(&trace, "publish", "name"),
+        [r#""/Tunables/kP""#]
+    );
+    let keys = final_keys(&trace);
+    assert!(
+        keys.contains(r#""/Arm/Pair/a","/Arm/Pair/b""#),
+        "{}",
+        &keys[..keys.len().min(400)]
+    );
+}
