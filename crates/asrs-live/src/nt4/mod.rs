@@ -17,8 +17,8 @@ pub use publisher::{
     PublisherStatusCallback, PublisherWindow,
 };
 pub use source::{
-    AKIT_PREFIX, AKIT_TUNING_PREFIX, DS_PREFIX, Nt4Mode, Nt4Source, Nt4Tuner, Nt4Window,
-    WPILOG_PREFIX,
+    AKIT_PREFIX, AKIT_TUNING_PREFIXES, DS_PREFIX, Nt4Mode, Nt4Source, Nt4Tuner, Nt4Window,
+    SCHEMA_PREFIX, WPILOG_PREFIX, is_akit_tuning_key,
 };
 pub use tokio_transport::TokioTransport;
 pub use transport::{NetEvent, Nt4Transport, ReadyState, SocketId, WsMessage};

@@ -5,11 +5,12 @@
 #![allow(dead_code)]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::rc::Rc;
 
 use asrs_js::string::JsString;
-use asrs_js::time::{Clock, V8MathRandom};
+use asrs_js::time::{Clock, Rng, V8MathRandom};
 use asrs_live::http::{FetchEvent, FetchTransport, Response};
 use asrs_live::nt4::{
     NetEvent, Nt4Client, Nt4Context, Nt4Handler, Nt4Transport, PublisherPreferences, ReadyState,
@@ -708,6 +709,84 @@ pub fn run(
     Ok(trace.lines())
 }
 
+/// Upstream 8321eb39, newer than the pin the vectors record, subscribes AdvantageKit mode to
+/// `/Tunables/` and `/.schema/` as well. These are the recorded lines (from 1) it supersedes;
+/// drop this and its callers when the pin moves past that commit.
+const AKIT_SUBSCRIPTIONS: [(&str, &[usize]); 5] = [
+    ("live/nt4/v40-akit-lowbandwidth", &[15, 55, 61, 85]),
+    ("live/nt4/v41-akit-nofields", &[11, 70, 92]),
+    ("live/nt4/v41-akit-tuner", &[13]),
+    ("hub/lifecycle-live-nt4-modes", &[10, 33, 44]),
+    ("hub/lifecycle-live-nt4-nofields", &[12]),
+];
+
+/// Vector `id`'s recorded lines as upstream 8321eb39 would write them.
+pub fn with_akit_tunables(id: &str, mut lines: Vec<String>) -> Vec<String> {
+    let Some((_, superseded)) = AKIT_SUBSCRIPTIONS.iter().find(|(name, _)| *name == id) else {
+        return lines;
+    };
+    for number in *superseded {
+        let line = &mut lines[number - 1];
+        let old = r#"[\"/AdvantageKit/\",\"/Tuning/\"]"#;
+        assert!(line.contains(old), "{id}: line {number} is not superseded");
+        *line = line.replace(
+            old,
+            r#"[\"/AdvantageKit/\",\"/Tunables/\",\"/Tuning/\",\"/.schema/\"]"#,
+        );
+    }
+    if id == "live/nt4/v40-akit-lowbandwidth" {
+        lines = with_root_schema_subscription(lines);
+    }
+    lines
+}
+
+/// Low bandwidth mode subscribes to `/.schema` just before each `/AdvantageKit/.schema`. That
+/// takes a uid from `Math.random()`, so every later uid is the session's next draw instead.
+fn with_root_schema_subscription(lines: Vec<String>) -> Vec<String> {
+    const SEED: u64 = 254;
+    const SOURCE_UUID_DRAWS: usize = 32;
+    const AKIT_SCHEMA: &str = r#"[\"/AdvantageKit/.schema\"]"#;
+    const ROOT_SCHEMA: &str = r#"[\"/.schema\"]"#;
+    let draws = || {
+        let mut random = V8MathRandom::from_seed(SEED);
+        std::iter::repeat_with(move || (random.next_f64() * 99999999.0) as u32)
+            .skip(SOURCE_UUID_DRAWS)
+    };
+    let (mut pinned, mut shifted) = (draws(), draws());
+    let mut uids: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut roots: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut out = Vec::new();
+    for mut line in lines {
+        let uid = [r#"\"subuid\":"#, r#"\"pubuid\":"#]
+            .iter()
+            .find_map(|key| line.split_once(key))
+            .map(|(_, rest)| {
+                let end = rest.find([',', '}']).expect("the end of a uid");
+                rest[..end].parse::<u32>().expect("a uid")
+            });
+        if let Some(uid) = uid {
+            if let Entry::Vacant(entry) = uids.entry(uid) {
+                assert_eq!(pinned.next(), Some(uid), "uids in draw order");
+                if line.contains(AKIT_SCHEMA) {
+                    roots.insert(uid, shifted.next().expect("a draw"));
+                }
+                entry.insert(shifted.next().expect("a draw"));
+            }
+            let renamed = |to: u32| line.replace(&uid.to_string(), &to.to_string());
+            if let Some(root) = roots.get(&uid) {
+                out.push(renamed(*root).replace(AKIT_SCHEMA, ROOT_SCHEMA));
+            }
+            line = renamed(uids[&uid]);
+        }
+        let value = |uid: &u32| format!(r#"{{"b":"94ce{uid:08x}"#);
+        if let Some((old, new)) = uids.iter().find(|(old, _)| line.contains(&value(old))) {
+            line = line.replace(&value(old), &value(new));
+        }
+        out.push(line);
+    }
+    out
+}
+
 /// Loads the session's committed vector and checks `produced` against it, line for line.
 pub fn check_trace(id: &str, produced: Vec<String>) -> Result<usize, String> {
     let expected: Vec<String> = vectors::load(id)
@@ -715,6 +794,7 @@ pub fn check_trace(id: &str, produced: Vec<String>) -> Result<usize, String> {
         .into_iter()
         .map(|r| r.text)
         .collect();
+    let expected = with_akit_tunables(id, expected);
     if let Some(i) =
         (0..expected.len().max(produced.len())).find(|&i| expected.get(i) != produced.get(i))
     {
