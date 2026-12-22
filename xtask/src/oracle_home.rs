@@ -1,0 +1,374 @@
+//! One oracle install per pin for every worktree on a machine, and the free space check.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::Result;
+use crate::oracle::{self, Paths};
+use crate::pack;
+
+pub(crate) const HOME_VARIABLE: &str = "ASRS_ORACLE_HOME";
+const MIN_FREE_GIB: u64 = 8;
+const KIB_PER_GIB: u64 = 1 << 20;
+
+fn pin_name() -> String {
+    format!(
+        "{}-electron-{}",
+        &oracle::UPSTREAM_COMMIT[..12],
+        oracle::ELECTRON_VERSION
+    )
+}
+
+/// The shared install this checkout uses: the one under `$ASRS_ORACLE_HOME`, or else the one an
+/// earlier setup linked. `None` means the checkout keeps its own.
+pub(crate) fn shared_dir(paths: &Paths) -> Result<Option<PathBuf>> {
+    let home = std::env::var_os(HOME_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve(home.as_deref(), &paths.upstream, &pin_name())
+}
+
+fn resolve(home: Option<&Path>, upstream: &Path, pin: &str) -> Result<Option<PathBuf>> {
+    if let Some(home) = home {
+        if !home.is_absolute() {
+            return Err(format!(
+                "{HOME_VARIABLE} must be an absolute path, not {}",
+                home.display()
+            ));
+        }
+        if fs::symlink_metadata(upstream).is_ok_and(|m| !m.is_symlink()) {
+            return Err(format!(
+                "{} is this checkout's own install; remove it to use the shared one in {}, or unset {HOME_VARIABLE}",
+                upstream.display(),
+                home.display()
+            ));
+        }
+        return Ok(Some(home.join(pin)));
+    }
+    let Ok(target) = fs::read_link(upstream) else {
+        return Ok(None);
+    };
+    match target.parent() {
+        Some(dir) if dir.is_absolute() && dir.file_name().is_some_and(|n| n == pin) => {
+            Ok(Some(dir.to_path_buf()))
+        }
+        _ => Err(format!(
+            "{} links to {}, which is not a shared install of the pin ({pin}); set {HOME_VARIABLE} to relink it, or remove the link",
+            upstream.display(),
+            target.display()
+        )),
+    }
+}
+
+/// Runs `build` on the shared install in `dir` unless it is already complete, then links it into
+/// the checkout. Setups that share a home take turns, because they also share its downloads.
+pub(crate) fn install(
+    paths: &Paths,
+    dir: &Path,
+    force: bool,
+    source: &str,
+    build: impl FnOnce(&Paths) -> Result,
+) -> Result {
+    let shared = paths.shared(dir);
+    let _lock = lock(dir.parent().expect("the pin directory is inside the home"))?;
+    if !force && is_complete(&shared) {
+        eprintln!("==> shared oracle {}: up to date", dir.display());
+    } else {
+        eprintln!("==> shared oracle {}", dir.display());
+        build(&shared)?;
+        oracle::write_install(&shared, source)?;
+    }
+    link(&shared.upstream, &paths.upstream)
+}
+
+fn is_complete(shared: &Paths) -> bool {
+    oracle::installed(shared).is_ok()
+        && shared.electron().is_ok_and(|e| e.is_file())
+        && pack::BUILT
+            .iter()
+            .all(|f| shared.upstream.join(f).is_file())
+}
+
+fn lock(home: &Path) -> Result<File> {
+    let path = home.join("setup.lock");
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
+    let file = File::create(&path).map_err(err)?;
+    if file.try_lock().is_err() {
+        eprintln!("waiting for another oracle setup ({})", path.display());
+        file.lock().map_err(err)?;
+    }
+    Ok(file)
+}
+
+fn link(target: &Path, link: &Path) -> Result {
+    let err = |e: std::io::Error| format!("{}: {e}", link.display());
+    match fs::read_link(link) {
+        Ok(existing) if existing == target => return Ok(()),
+        Ok(_) => fs::remove_file(link).map_err(err)?,
+        Err(_) => {}
+    }
+    fs::create_dir_all(link.parent().expect("the link is inside target/oracle")).map_err(err)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).map_err(err)
+    }
+    #[cfg(windows)]
+    Err(format!("{HOME_VARIABLE} is not supported on Windows"))
+}
+
+/// Fails unless every volume that holds one of `dirs` has room for an install or a parity build.
+pub(crate) fn require_free_space(dirs: &[&Path]) -> Result {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    for dir in dirs {
+        check_free(dir, free_kib(dir)?)?;
+    }
+    Ok(())
+}
+
+fn check_free(dir: &Path, free_kib: u64) -> Result {
+    if free_kib >= MIN_FREE_GIB * KIB_PER_GIB {
+        return Ok(());
+    }
+    Err(format!(
+        "only {:.1} GiB free on the volume of {}; this needs at least {MIN_FREE_GIB} GiB",
+        free_kib as f64 / KIB_PER_GIB as f64,
+        dir.display()
+    ))
+}
+
+fn free_kib(dir: &Path) -> Result<u64> {
+    let existing = dir
+        .ancestors()
+        .find(|d| d.exists())
+        .ok_or_else(|| format!("{}: no such volume", dir.display()))?;
+    let output = Command::new("df")
+        .arg("-Pk")
+        .arg(existing)
+        .output()
+        .map_err(|e| format!("running df: {e}"))?;
+    parse_df(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| format!("df reported no free space for {}", existing.display()))
+}
+
+/// The available column of `df -Pk`, found from the capacity column after it, because volume
+/// names can contain spaces.
+fn parse_df(output: &str) -> Option<u64> {
+    let fields: Vec<&str> = output.lines().nth(1)?.split_whitespace().collect();
+    let capacity = fields.iter().position(|f| f.ends_with('%'))?;
+    fields.get(capacity.checked_sub(1)?)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_space_below_the_budget_is_refused() {
+        let dir = Path::new("/x");
+        assert!(check_free(dir, 8 * KIB_PER_GIB).is_ok());
+        let error = check_free(dir, 8 * KIB_PER_GIB - 1).unwrap_err();
+        assert!(error.contains("/x") && error.contains("8 GiB"), "{error}");
+    }
+
+    #[test]
+    fn df_output_is_read_from_the_capacity_column() {
+        let header = "Filesystem 1024-blocks Used Available Capacity Mounted on\n";
+        let row = |r: &str| parse_df(&format!("{header}{r}\n"));
+        assert_eq!(row("/dev/disk3s1 482797652 411 42 91% /Data"), Some(42));
+        assert_eq!(row("map auto_home 10 3 7 30% /My Disk"), Some(7));
+        assert_eq!(row("/dev/disk3s1 10 3 -7 100% /"), None);
+        assert_eq!(parse_df(header), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_space_of_a_directory_not_created_yet_is_its_volumes() {
+        assert!(free_kib(&std::env::temp_dir().join("asrs-none/a/b")).unwrap() > 0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod install_tests {
+    use std::cell::Cell;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("asrs-oracle-home-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn checkout(&self, name: &str) -> Paths {
+            Paths::new()
+                .unwrap()
+                .shared(&self.0.join(name).join("target/oracle"))
+        }
+
+        fn pin(&self) -> PathBuf {
+            self.0.join("home").join(pin_name())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_build(shared: &Paths) -> Result {
+        let electron = shared.upstream.join("node_modules/electron");
+        fs::create_dir_all(electron.join("dist")).unwrap();
+        fs::write(electron.join("path.txt"), "electron").unwrap();
+        fs::write(electron.join("dist/electron"), "").unwrap();
+        for file in pack::BUILT {
+            let file = shared.upstream.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        fs::write(shared.upstream.join("package.json"), r#"{"version":"1"}"#).unwrap();
+        Ok(())
+    }
+
+    fn never(_: &Paths) -> Result {
+        panic!("a complete install was rebuilt")
+    }
+
+    #[test]
+    fn a_second_checkout_links_the_first_ones_install() {
+        let scratch = Scratch::new("reuse");
+        let (a, b) = (scratch.checkout("a"), scratch.checkout("b"));
+        install(&a, &scratch.pin(), false, "build", fake_build).unwrap();
+        install(&b, &scratch.pin(), false, "build", never).unwrap();
+        for paths in [&a, &b] {
+            assert_eq!(
+                fs::read_link(&paths.upstream).unwrap(),
+                scratch.pin().join("upstream")
+            );
+            assert!(!paths.install.exists());
+        }
+        let rebuilt = Cell::new(false);
+        install(&b, &scratch.pin(), true, "build", |shared| {
+            rebuilt.set(true);
+            fake_build(shared)
+        })
+        .unwrap();
+        assert!(rebuilt.get());
+    }
+
+    #[test]
+    fn a_failed_or_damaged_install_is_built_again() {
+        let scratch = Scratch::new("damaged");
+        let paths = scratch.checkout("a");
+        let failed = install(&paths, &scratch.pin(), false, "build", |shared| {
+            fake_build(shared)?;
+            Err("interrupted".to_owned())
+        });
+        assert_eq!(failed, Err("interrupted".to_owned()));
+        assert!(fs::symlink_metadata(&paths.upstream).is_err());
+
+        let shared = paths.shared(&scratch.pin());
+        assert!(!is_complete(&shared));
+        install(&paths, &scratch.pin(), false, "build", fake_build).unwrap();
+        assert!(is_complete(&shared));
+
+        fs::remove_file(shared.electron().unwrap()).unwrap();
+        assert!(!is_complete(&shared));
+        fake_build(&shared).unwrap();
+        fs::remove_file(shared.upstream.join("bundles/wpilogIndexer.wasm")).unwrap();
+        assert!(!is_complete(&shared));
+        fake_build(&shared).unwrap();
+        let record = fs::read_to_string(&shared.install).unwrap();
+        fs::write(
+            &shared.install,
+            record.replace(oracle::ELECTRON_VERSION, "1.0.0"),
+        )
+        .unwrap();
+        assert!(!is_complete(&shared));
+    }
+
+    #[test]
+    fn setups_that_share_a_home_take_turns() {
+        let scratch = Scratch::new("turns");
+        let builds = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for name in ["a", "b", "c"] {
+                let (scratch, builds) = (&scratch, &builds);
+                scope.spawn(move || {
+                    install(
+                        &scratch.checkout(name),
+                        &scratch.pin(),
+                        false,
+                        "build",
+                        |shared| {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            fake_build(shared)
+                        },
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(builds.into_inner(), 1);
+    }
+
+    #[test]
+    fn the_shared_install_is_named_by_the_home_or_by_an_earlier_link() {
+        let scratch = Scratch::new("resolve");
+        let home = scratch.0.join("home");
+        let upstream = scratch.0.join("upstream");
+        assert_eq!(resolve(None, &upstream, "new"), Ok(None));
+        assert_eq!(
+            resolve(Some(&home), &upstream, "new"),
+            Ok(Some(home.join("new")))
+        );
+        assert!(resolve(Some(Path::new("home")), &upstream, "new").is_err());
+
+        symlink(home.join("new/upstream"), &upstream).unwrap();
+        assert_eq!(resolve(None, &upstream, "new"), Ok(Some(home.join("new"))));
+    }
+
+    #[test]
+    fn a_link_to_another_pin_is_replaced_only_when_the_home_is_named() {
+        let scratch = Scratch::new("repin");
+        let home = scratch.0.join("home");
+        let paths = scratch.checkout("a");
+        fs::create_dir_all(home.join("old/upstream")).unwrap();
+        link(&home.join("old/upstream"), &paths.upstream).unwrap();
+        let error = resolve(None, &paths.upstream, &pin_name()).unwrap_err();
+        assert!(error.contains(HOME_VARIABLE), "{error}");
+
+        let dir = resolve(Some(&home), &paths.upstream, &pin_name())
+            .unwrap()
+            .unwrap();
+        install(&paths, &dir, false, "build", fake_build).unwrap();
+        assert_eq!(
+            fs::read_link(&paths.upstream).unwrap(),
+            dir.join("upstream")
+        );
+        assert!(home.join("old/upstream").is_dir());
+    }
+
+    #[test]
+    fn a_checkouts_own_install_is_never_replaced() {
+        let scratch = Scratch::new("own");
+        let upstream = scratch.0.join("upstream");
+        fs::create_dir_all(&upstream).unwrap();
+        assert_eq!(resolve(None, &upstream, "new"), Ok(None));
+        let error = resolve(Some(&scratch.0.join("home")), &upstream, "new").unwrap_err();
+        assert!(error.contains("own install"), "{error}");
+        assert!(upstream.is_dir());
+    }
+}

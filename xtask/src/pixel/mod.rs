@@ -13,6 +13,7 @@ use asrs_parity::pixel::{self, Rgba};
 
 use crate::app::{Live, Robot};
 use crate::oracle::Paths;
+use crate::oracle_home::require_free_space;
 use crate::{Result, app, cargo, gl, workspace_root};
 pub(crate) use gates::TIMELINE_TOLERANCE;
 use gates::{Capture, Dump, GlDump, Outcome, Patch, PlatformMask, Rect, RenderMode, TextInk};
@@ -1004,6 +1005,10 @@ impl PortOptions {
 }
 
 fn port_binary() -> Result<PathBuf> {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root().join("target"));
+    require_free_space(&[&target])?;
     cargo(&[
         "build",
         "--locked",
@@ -1014,9 +1019,6 @@ fn port_binary() -> Result<PathBuf> {
         "--bin",
         "asrs",
     ])?;
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root().join("target"));
     Ok(target
         .join("debug")
         .join(format!("asrs{}", std::env::consts::EXE_SUFFIX)))

@@ -21,6 +21,7 @@ mod libm;
 mod licenses;
 mod mutate;
 mod oracle;
+mod oracle_home;
 mod pack;
 mod parity;
 mod perf;
