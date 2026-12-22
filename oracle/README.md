@@ -15,7 +15,7 @@ emsdk at that commit. xtask, CI (`cargo xtask pin --github-env`) and asrs-model'
 
 ```sh
 cargo xtask pin                                # print it
-cargo xtask pin --check                        # compare it with upstream's files at that commit
+cargo xtask pin --check                        # compare it with upstream's files and reference/
 cargo xtask oracle repin <commit> [--dry-run]  # move it to what upstream has at another commit
 cargo xtask oracle reference                   # check the pinned commit out in reference/AdvantageScope
 ```
@@ -50,7 +50,8 @@ process as `ASRS_CACHE`; Rust tests resolve it with `asrs_parity::cache`.
 
 Setup ends by writing `target/oracle/install.json` (upstream commit, Electron version, whether
 it was built or unpacked, and the host). `gen` and `corpus gen` refuse to run unless that
-record matches the commit and Electron version xtask pins.
+record matches the commit and Electron version in `parity/pin.toml`, and nothing runs the
+oracle's Electron while the record names another pin.
 
 ### Other hosts: packs
 

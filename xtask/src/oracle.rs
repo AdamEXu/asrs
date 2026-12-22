@@ -193,7 +193,12 @@ impl Paths {
         self.cache.join("emsdk")
     }
 
+    /// The oracle's Electron, refused when the oracle was set up for another pin. Setup itself runs
+    /// it before there is an install record.
     pub(crate) fn electron(&self) -> Result<PathBuf> {
+        if self.install.exists() {
+            installed(self)?;
+        }
         let package = self.upstream.join("node_modules/electron");
         let rel = fs::read_to_string(package.join("path.txt")).map_err(|_| {
             "Electron binary is not installed; run `cargo xtask oracle setup`".to_owned()
@@ -909,4 +914,38 @@ fn remove_stale(dst: &Path, rel: &Path, seen: &HashSet<PathBuf>) -> Result {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn electron_of_another_pins_oracle_is_refused() {
+        let dir = std::env::temp_dir().join(format!("asrs-stale-oracle-{}", std::process::id()));
+        let mut paths = Paths::new().unwrap();
+        paths.upstream = dir.join("upstream");
+        paths.install = dir.join("install.json");
+        let package = paths.upstream.join("node_modules/electron");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("path.txt"), "electron").unwrap();
+        let record = |commit: &str, electron: &str| {
+            let text = format!(r#"{{"upstreamCommit":"{commit}","electron":"{electron}"}}"#);
+            fs::write(&paths.install, text).unwrap();
+        };
+        let pin = &paths.pin;
+
+        assert!(paths.electron().is_ok(), "setup has no record yet");
+        record(&pin.commit, &pin.electron);
+        assert!(paths.electron().is_ok());
+        for (commit, electron) in [(&*"0".repeat(40), &*pin.electron), (&pin.commit, "1.0.0")] {
+            record(commit, electron);
+            let error = paths.electron().unwrap_err();
+            assert!(
+                error.contains("rerun `cargo xtask oracle setup`"),
+                "{error}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
