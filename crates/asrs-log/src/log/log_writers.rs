@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use asrs_js::json;
 use asrs_js::math;
 use asrs_js::string::{JsError, JsString};
-use asrs_js::value::JsValue;
+use asrs_js::value::{JsObject, JsValue};
 
 use super::LoggableType;
 use super::log_core::{Log, child_key_js};
@@ -326,10 +326,14 @@ impl Log {
         self.put_unknown_struct(key, timestamp, &decoded, false)
     }
 
-    /// `getUnit`: the unit of a Number field, cached until the field's metadata changes or the
-    /// field is deleted.
+    /// `getUnit`: the unit of a Number or NumberArray field, cached until the field's metadata
+    /// changes or the field is deleted. As upstream, an array's children keep their cached unit
+    /// when the array's metadata changes.
     pub fn get_unit(&self, key: &JsString) -> Option<&'static str> {
-        if self.get_type(key)? != LoggableType::Number {
+        if !matches!(
+            self.get_type(key)?,
+            LoggableType::Number | LoggableType::NumberArray
+        ) {
             return None;
         }
         if let Some(&unit) = self.field_unit_cache.lock().get(key) {
@@ -386,7 +390,7 @@ impl Log {
         if self.get_type(parent_key) != Some(LoggableType::NumberArray) {
             return None;
         }
-        units::get_unit_for_field(parent_key)
+        self.get_unit(parent_key)
     }
 
     /// `mergeWith(source, prefix)`: copies the source's fields (timestamps shifted by the merge
@@ -455,24 +459,33 @@ impl Log {
     }
 }
 
-/// The metadata-JSON step of `getUnit`: the last of `unit`, `units`, `Unit`, `Units` present,
-/// lowercased and looked up in `UNIT_SUFFIXES`. A present value that is not a string throws
-/// inside upstream's `try`, which abandons the step.
+/// The metadata-JSON step of `getUnit`: the unit named by the metadata object, or when it names
+/// none, by its `properties` object, looked up in `UNIT_SUFFIXES`.
 fn metadata_json_unit(metadata: &JsString) -> Option<&'static str> {
     let parsed = json::parse(metadata).ok()?;
     let JsValue::Object(object) = &parsed else {
         return None;
     };
-    let mut unit_value = JsString::new();
-    for name in UNIT_METADATA_KEYS {
-        match object.get(name) {
-            None => {}
-            Some(JsValue::String(text)) => unit_value = text.to_lower_case(),
-            Some(_) => return None,
-        }
+    let mut unit_value = object_unit(object);
+    if unit_value.is_empty()
+        && let Some(JsValue::Object(properties)) = object.get("properties")
+    {
+        unit_value = object_unit(properties);
     }
     if unit_value.is_empty() {
         return None;
     }
     units::unit_suffix(&unit_value)
+}
+
+/// The last string among `unit`, `units`, `Unit`, `Units`, lowercased, or empty.
+fn object_unit(object: &JsObject) -> JsString {
+    UNIT_METADATA_KEYS
+        .iter()
+        .rev()
+        .find_map(|name| match object.get(name) {
+            Some(JsValue::String(text)) => Some(text.to_lower_case()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }

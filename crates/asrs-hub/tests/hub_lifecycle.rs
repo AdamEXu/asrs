@@ -20,6 +20,9 @@ mod js_json;
 #[allow(dead_code, clippy::all)]
 mod live_support;
 
+#[path = "common/superseded.rs"]
+mod superseded;
+
 use std::cell::{Cell, RefCell};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -1181,7 +1184,7 @@ fn compare(spec: &Path, id: &str) -> Result<usize, String> {
             "the fixture reaches unmodeled host work: {unmodeled:?}"
         ));
     }
-    let records = vectors::load(id)?;
+    let records = vectors::supersede(vectors::load(id)?, &superseded::by_771f298d(id))?;
     for (i, record) in records.iter().enumerate() {
         let emit = emitted.get(i).ok_or_else(|| {
             format!(

@@ -227,6 +227,59 @@ pub fn load(id: &str) -> Result<Vec<Record>, String> {
     load_file(&path)
 }
 
+/// A recorded expectation that a fix ported ahead of the pin replaces: `from`, found exactly once
+/// in `line` of the vector, becomes `to`. An emptied line is a record the fix no longer makes, and
+/// a newline in `to` adds one it now makes.
+pub struct Superseded {
+    pub line: usize,
+    pub from: String,
+    pub to: String,
+}
+
+impl Superseded {
+    pub fn new(line: usize, from: impl Into<String>, to: impl Into<String>) -> Superseded {
+        Superseded {
+            line,
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+}
+
+/// Applies `changes` in order. A change that no longer fits its line fails, as it must once the
+/// vector is recorded again from an upstream with the fix.
+pub fn supersede(records: Vec<Record>, changes: &[Superseded]) -> Result<Vec<Record>, String> {
+    if let Some(change) = changes
+        .iter()
+        .find(|change| records.iter().all(|r| r.line != change.line))
+    {
+        return Err(format!("line {}: no record to supersede", change.line));
+    }
+    let mut out = Vec::with_capacity(records.len());
+    for record in records {
+        let mut changes = changes.iter().filter(|c| c.line == record.line).peekable();
+        if changes.peek().is_none() {
+            out.push(record);
+            continue;
+        }
+        let mut text = record.text;
+        for change in changes {
+            if text.matches(&change.from).count() != 1 {
+                return Err(format!(
+                    "line {}: the superseded text {:?} is not there exactly once",
+                    record.line, change.from
+                ));
+            }
+            text = text.replace(&change.from, &change.to);
+        }
+        out.extend(parse_records(&text)?.into_iter().map(|r| Record {
+            line: record.line,
+            ..r
+        }));
+    }
+    Ok(out)
+}
+
 fn load_file(path: &Path) -> Result<Vec<Record>, String> {
     parse_records(&read_text(path)?).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -433,6 +486,28 @@ mod tests {
             f64::INFINITY.to_bits(),
             f64::INFINITY.to_bits() - 1
         ));
+    }
+
+    #[test]
+    fn supersede_edits_drops_and_adds_records_and_rejects_a_stale_change() {
+        let records = || parse_records("{\"a\":1}\n{\"b\":2}\n{\"c\":3}").unwrap();
+        let changed = supersede(
+            records(),
+            &[
+                Superseded::new(1, "{\"a\"", "{\"new\":0}\n{\"a\""),
+                Superseded::new(1, "1}", "4}"),
+                Superseded::new(2, "{\"b\":2}", ""),
+            ],
+        )
+        .unwrap();
+        let changed: Vec<_> = changed.iter().map(|r| (r.line, r.text.as_str())).collect();
+        assert_eq!(
+            changed,
+            [(1, "{\"new\":0}"), (1, "{\"a\":4}"), (3, "{\"c\":3}")]
+        );
+        for stale in [Superseded::new(1, "2", ""), Superseded::new(9, "a", "")] {
+            assert!(supersede(records(), &[stale]).is_err());
+        }
     }
 
     #[test]

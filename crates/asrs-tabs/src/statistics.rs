@@ -15,7 +15,7 @@ use asrs_js::time;
 use asrs_js::value::{JsObject, JsValue, ToJs};
 use asrs_log::log::LogValueSet;
 use asrs_log::log::robot_state::{
-    AKIT_TIMESTAMP_KEYS, RobotMode, RobotStateRange, get_robot_state_ranges,
+    RobotMode, RobotStateRange, get_akit_timestamp_key, get_robot_state_ranges,
 };
 use asrs_model::selection::Selection;
 use asrs_model::source_list::{ListInput, ListOutput, SourceList, configs};
@@ -317,11 +317,7 @@ impl StatisticsController {
         let (state_ranges, akit_key, akit_timestamps, timestamp_range, sources) = {
             let log = cx.tab_log();
             let log = &*log;
-            let akit_key = log
-                .get_field_keys()
-                .iter()
-                .find(|key| AKIT_TIMESTAMP_KEYS.iter().any(|k| eq_str(key, k)))
-                .cloned();
+            let akit_key = get_akit_timestamp_key(log);
             let akit_timestamps = akit_key
                 .as_ref()
                 .and_then(|key| log.get_number(key, f64::NEG_INFINITY, f64::INFINITY, None, None));

@@ -11,11 +11,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use asrs_js::math;
-use asrs_js::string::JsString;
 use asrs_js::time::Clock;
 use asrs_js::value::{JsObject, JsValue};
 use asrs_log::log::Log;
-use asrs_log::log::robot_state::AKIT_TIMESTAMP_KEYS;
+use asrs_log::log::robot_state::get_akit_timestamp_key;
 
 use crate::messages::{HubToMain, NamedMessage};
 use crate::selection::{Selection, SelectionMode, TimeSupplier};
@@ -418,12 +417,7 @@ impl Selection for SelectionImpl {
     fn step_cycle(&mut self, is_forward: bool) {
         let log = self.log.clone();
         let log = log.borrow();
-        let akit_key = log.get_field_keys().into_iter().find(|key| {
-            AKIT_TIMESTAMP_KEYS
-                .iter()
-                .any(|k| *key == JsString::from(*k))
-        });
-        match akit_key {
+        match get_akit_timestamp_key(&log) {
             Some(key) => {
                 let data = log.get_number(&key, f64::NEG_INFINITY, f64::INFINITY, None, None);
                 let Some(data) = data else { return };

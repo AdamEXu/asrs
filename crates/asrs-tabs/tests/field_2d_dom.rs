@@ -81,7 +81,7 @@ use asrs_model::source_list::{Env, ItemView, Length, SourceList};
 use asrs_model::source_list_config::SourceListItemState;
 use asrs_model::tab_controller::{TabController, TabRenderer};
 use asrs_parity::Value;
-use asrs_parity::vectors::{Record, load, vectors_dir};
+use asrs_parity::vectors::{Record, Superseded, load, supersede, vectors_dir};
 use asrs_tabs::cx::TabCx;
 use asrs_tabs::field_2d::{
     Field2dCommand, Field2dController, Field2dDom, Field2dRenderer, ScrollArgs,
@@ -1554,8 +1554,37 @@ fn case_ids() -> Vec<String> {
     ids
 }
 
+/// What AdvantageScope 771f298d (#471), ported ahead of the pin, changes in these vectors: a source
+/// without its type's colour option no longer throws. Delete this once they are recorded from an
+/// upstream that has it.
+fn superseded(id: &str) -> Vec<Superseded> {
+    const ERROR: &str = "TypeError: Cannot read properties of undefined (reading 'startsWith')";
+    if id != "dom/field-2d/missing-options" {
+        return Vec::new();
+    }
+    [
+        (29, "eval"),
+        (40, "requestAnimationFrame"),
+        (52, "eval"),
+        (61, "eval"),
+        (70, "eval"),
+    ]
+    .into_iter()
+    .flat_map(|(line, thrown_from)| {
+        [
+            Superseded::new(line, format!(r#","threw":"{ERROR}""#), ""),
+            Superseded::new(
+                line + 1,
+                format!(r#"{{"exception":"{thrown_from}","error":"{ERROR}"}}"#),
+                "",
+            ),
+        ]
+    })
+    .collect()
+}
+
 fn run_case(id: &str) -> Result<Stats, String> {
-    let records = load(id)?;
+    let records = supersede(load(id)?, &superseded(id)).map_err(|e| format!("{id} {e}"))?;
     let mut harness = Harness::new();
     let mut iter = records.iter();
     while let Some(record) = iter.next() {
