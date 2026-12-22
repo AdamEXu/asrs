@@ -20,7 +20,8 @@ use asrs_log::colors::ensure_theme_contrast;
 use asrs_log::line_graph_filter::LineGraphFilter;
 use asrs_log::units::get_suffix_for_filter;
 use asrs_log::util::{
-    ValueScaler, calc_axis_step_size, clamp_value, clean_float, scale_value, shift_color,
+    ValueScaler, calc_axis_fraction_digits, calc_axis_step_size, clamp_value, clean_float,
+    format_axis_number, scale_value, shift_color,
 };
 use asrs_model::messages::{HubToMain, NamedMessage};
 use asrs_model::preferences::{Preferences, Timestamps};
@@ -131,13 +132,21 @@ fn at(values: &[f64], i: isize) -> f64 {
 }
 
 /// `units.suffix`, or the TypeError reading it from `undefined`.
-fn axis_value_text(value: f64, units: AxisUnits, filter: &JsValue) -> Result<String, JsError> {
+fn axis_value_text(
+    value: f64,
+    step_size: f64,
+    units: AxisUnits,
+    filter: &JsValue,
+) -> Result<String, JsError> {
+    let fraction_digits = calc_axis_fraction_digits(step_size);
     let value_clean = if math::abs(value) < MAX_DECIMAL_VALUE {
-        clean_float(value)
+        let fixed = number::to_fixed(value, fraction_digits).map_err(JsError::range)?;
+        number::to_number(JsString::from(fixed).units())
     } else {
         math::round(value)
     };
-    let mut output = number::to_string(value_clean);
+    let value_clean = if value_clean == 0.0 { 0.0 } else { value_clean };
+    let mut output = format_axis_number(value_clean, fraction_digits);
     match units {
         AxisUnits::None => {}
         AxisUnits::Unknown => {
@@ -541,7 +550,7 @@ impl LineGraphRenderer {
             let mut length: f64 = 0.0;
             let mut value = math::floor(range[1] / step_size) * step_size;
             while value > range[0] {
-                let label = axis_value_text(value, units, filter)?;
+                let label = axis_value_text(value, step_size, units, filter)?;
                 length = math::max2(length, ctx.measure_text(text, &label).width);
                 value -= step_size;
             }
@@ -1081,7 +1090,11 @@ impl LineGraphRenderer {
 
                 ctx.set_global_alpha(1.0);
                 if math::abs(step_pos) < MAX_DECIMAL_VALUE || step_pos % 1.0 == 0.0 {
-                    ctx.fill_text(axis_value_text(step_pos, units, filter)?, text_x, y);
+                    ctx.fill_text(
+                        axis_value_text(step_pos, step_size, units, filter)?,
+                        text_x,
+                        y,
+                    );
                     ctx.begin_path();
                     ctx.move_to(edge_x, y);
                     ctx.line_to(tick_x, y);
@@ -1124,6 +1137,7 @@ impl LineGraphRenderer {
         }
 
         ctx.set_text_align("center");
+        let time_fraction_digits = calc_axis_fraction_digits(time_step_size);
         let mut step_pos =
             math::ceil(clean_float(display_time_range[0] / time_step_size)) * time_step_size;
         let mut iter_count = 0;
@@ -1138,7 +1152,7 @@ impl LineGraphRenderer {
                 x = graph_left + graph_width;
             }
 
-            let mut label = number::to_string(clean_float(step_pos));
+            let mut label = format_axis_number(clean_float(step_pos), time_fraction_digits);
             label.push('s');
             if is_start_at_0 {
                 label.insert(0, '+');
@@ -1218,5 +1232,177 @@ impl<C: TabCx + ?Sized> TabRenderer<C> for LineGraphRenderer {
 
     fn needs_draw(&self) -> bool {
         self.dom.borrow().painted.is_some() || !self.help_timers.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use asrs_canvas::display::Call;
+    use asrs_canvas::text::FixedAdvance;
+    use asrs_js::time::SystemClock;
+    use asrs_log::log::Log;
+    use asrs_model::selection_impl::SelectionImpl;
+
+    use super::*;
+
+    fn labels(command: &LineGraphCommand, width: f64, height: f64) -> (Vec<String>, OverlayStyle) {
+        let mut renderer = LineGraphRenderer::new(
+            true,
+            Rc::new(SystemClock),
+            Rc::default(),
+            Rc::new(RefCell::new(FixedAdvance)),
+        );
+        let mut selection =
+            SelectionImpl::new(Rc::new(RefCell::new(Log::new(true))), Rc::new(SystemClock));
+        let frame = LineGraphFrame {
+            width,
+            height,
+            device_pixel_ratio: 1.0,
+            light: true,
+            preferences: None,
+        };
+        let canvas = renderer
+            .render_frame(&frame, command, &mut selection, &mut FixedAdvance)
+            .unwrap()
+            .unwrap();
+        let labels = canvas
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::FillText { text, .. } => Some(text.to_string_lossy()),
+                _ => None,
+            })
+            .collect();
+        (labels, renderer.style().clone())
+    }
+
+    fn command() -> LineGraphCommand {
+        LineGraphCommand {
+            time_range: [0.0, 10.0],
+            display_offset: 0.0,
+            selection_mode: SelectionMode::Idle,
+            selected_time: None,
+            hovered_time: None,
+            grab_zoom_range: None,
+            left_range: [0.0, 1.0],
+            right_range: [0.0, 1.0],
+            show_left_axis: false,
+            show_right_axis: false,
+            left_units: AxisUnits::None,
+            right_units: AxisUnits::None,
+            left_filter: JsValue::Number(0.0),
+            right_filter: JsValue::Number(0.0),
+            priority_axis: Axis::Left,
+            left_fields: Vec::new(),
+            right_fields: Vec::new(),
+            discrete_fields: Vec::new(),
+            alerts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn zoomed_value_axes_label_every_step_differently() {
+        let (labels, style) = labels(
+            &LineGraphCommand {
+                left_range: [0.0, 1e-5],
+                right_range: [1.0, 1.00001],
+                show_left_axis: true,
+                show_right_axis: true,
+                ..command()
+            },
+            500.0,
+            643.0,
+        );
+        let left = [
+            "0.00001",
+            "0.0000095",
+            "0.000009",
+            "0.0000085",
+            "0.000008",
+            "0.0000075",
+            "0.000007",
+            "0.0000065",
+            "0.000006",
+            "0.0000055",
+            "0.000005",
+            "0.0000045",
+            "0.000004",
+            "0.0000035",
+            "0.000003",
+            "0.0000025",
+            "0.000002",
+            "0.0000015",
+            "0.000001",
+            "0.0000005",
+        ];
+        let right = [
+            "1.00001",
+            "1.0000095",
+            "1.000009",
+            "1.0000085",
+            "1.000008",
+            "1.0000075",
+            "1.000007",
+            "1.0000065",
+            "1.000006",
+            "1.0000055",
+            "1.000005",
+            "1.0000045",
+            "1.000004",
+            "1.0000035",
+            "1.000003",
+            "1.0000025",
+            "1.000002",
+            "1.0000015",
+            "1.000001",
+            "1.0000005",
+        ];
+        assert_eq!(labels[..20], left);
+        assert_eq!(labels[20..40], right);
+        assert_eq!(style.scroll_left, Some(85.0));
+        assert_eq!(style.scroll_right, Some(85.0));
+    }
+
+    #[test]
+    fn value_axis_labels_a_negative_residue_as_zero() {
+        let (labels, _) = labels(
+            &LineGraphCommand {
+                left_range: [-0.1, 0.1],
+                show_left_axis: true,
+                ..command()
+            },
+            500.0,
+            343.0,
+        );
+        assert_eq!(
+            labels[..7],
+            ["0.1", "0.08", "0.06", "0.04", "0.02", "0", "-0.02"]
+        );
+    }
+
+    #[test]
+    fn time_axis_labels_stop_at_the_step_digits() {
+        let (labels, _) = labels(
+            &LineGraphCommand {
+                time_range: [1.7e9, 1.7e9 + 1.0],
+                ..command()
+            },
+            2050.0,
+            400.0,
+        );
+        let expected = [
+            "+1700000000s",
+            "+1700000000.1s",
+            "+1700000000.2s",
+            "+1700000000.3s",
+            "+1700000000.4s",
+            "+1700000000.5s",
+            "+1700000000.6s",
+            "+1700000000.7s",
+            "+1700000000.8s",
+            "+1700000000.9s",
+            "+1700000001s",
+        ];
+        assert_eq!(labels, expected);
     }
 }

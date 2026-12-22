@@ -12,7 +12,10 @@ use asrs_js::time::Clock;
 use asrs_js::value::{JsObject, JsValue};
 use asrs_log::log::robot_state::{RobotMode, get_robot_state_ranges};
 use asrs_log::log::{Log, TimestampDisplay};
-use asrs_log::util::{calc_axis_step_size, clamp_value, clean_float, scale_value};
+use asrs_log::util::{
+    calc_axis_fraction_digits, calc_axis_step_size, clamp_value, clean_float, format_axis_number,
+    scale_value,
+};
 use asrs_model::messages::{HubToMain, NamedMessage};
 use asrs_model::preferences::{Preferences, Timestamps};
 use asrs_model::selection::Selection;
@@ -409,6 +412,7 @@ impl Timeline {
         let is_start_at_0 = !frame
             .preferences
             .is_some_and(|p| p.timestamps == Timestamps::Original);
+        let fraction_digits = calc_axis_fraction_digits(step_size);
         let mut step_pos = math::ceil(clean_float(display_time_range[0] / step_size)) * step_size;
         let mut iter_count = 0;
         while {
@@ -420,7 +424,7 @@ impl Timeline {
                 break;
             }
 
-            let mut label = asrs_js::number::to_string(clean_float(step_pos));
+            let mut label = format_axis_number(clean_float(step_pos), fraction_digits);
             label.push('s');
             if is_start_at_0 {
                 label.insert(0, '+');
@@ -513,4 +517,69 @@ impl ScrollTarget {
 
 fn light_dark(light: bool, l: &'static str, d: &'static str) -> &'static str {
     if light { l } else { d }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use asrs_canvas::display::Call;
+    use asrs_canvas::text::FixedAdvance;
+    use asrs_js::time::SystemClock;
+    use asrs_model::selection_impl::SelectionImpl;
+
+    use super::*;
+
+    #[test]
+    fn time_labels_stop_at_the_step_digits() {
+        let mut log = Log::new(true);
+        log.put_number(&"/x".into(), 1.7e9, 0.0).unwrap();
+        log.put_number(&"/x".into(), 1.7e9 + 10.0, 0.0).unwrap();
+        let log = Rc::new(RefCell::new(log));
+        let clock = Rc::new(SystemClock);
+        let mut selection = SelectionImpl::new(log.clone(), clock.clone());
+        selection.set_grab_zoom_range(Some([1.7e9, 1.7e9 + 1.0]));
+        selection.finish_grab_zoom();
+        let preferences = Preferences {
+            has_scrolled_timeline: true,
+            timestamps: Timestamps::Original,
+            ..Preferences::default()
+        };
+        let canvas = Timeline::new(clock)
+            .periodic(
+                &TimelineFrame {
+                    width: 2000.0,
+                    height: 50.0,
+                    device_pixel_ratio: 1.0,
+                    light: true,
+                    preferences: Some(&preferences),
+                },
+                &mut selection,
+                &log.borrow(),
+                &mut FixedAdvance,
+            )
+            .unwrap();
+        let labels: Vec<String> = canvas
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::FillText { text, .. } => Some(text.to_string_lossy()),
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            "1700000000s",
+            "1700000000.1s",
+            "1700000000.2s",
+            "1700000000.3s",
+            "1700000000.4s",
+            "1700000000.5s",
+            "1700000000.6s",
+            "1700000000.7s",
+            "1700000000.8s",
+            "1700000000.9s",
+            "1700000001s",
+        ];
+        assert_eq!(labels, expected);
+    }
 }
