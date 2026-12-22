@@ -6,27 +6,32 @@ use std::process::{Command, Stdio};
 
 use asrs_parity::json::{self, Json};
 
+use crate::pin::{self, Pin};
 use crate::{Result, canvas, coverage, dom, historical, pack, vectors, workspace_root};
 
-pub(crate) const ELECTRON_VERSION: &str = "39.2.7";
-pub(crate) const EMSDK_VERSION: &str = "4.0.12";
-pub(crate) const UPSTREAM_COMMIT: &str = "8fc5b89fc93be5dba5a66005ea6111fa16594aa8";
 const TESSERACT_DATA: &str = "eng.traineddata.gz";
 const TESSERACT_SHA256: &str = "45b4cb346724ac1774f1c36f42f182b887bcdb28ebe63e6fff90ac41f3fcff91";
-const UPSTREAM_REPO: &str = "https://github.com/Mechanical-Advantage/AdvantageScope.git";
 const EMSDK_REPO: &str = "https://github.com/emscripten-core/emsdk.git";
 
 const USAGE: &str = "usage: cargo xtask oracle <command>
 
 commands:
+  repin <commit> [--dry-run]
+                      move the pin in parity/pin.toml: read the version, Electron and emsdk from
+                      upstream's package.json, package-lock.json and wasmCompile.mjs at that
+                      commit, print them and write the file. The commit must be in the clone
+                      behind reference/AdvantageScope
+  reference           check the pinned commit out in reference/AdvantageScope. A linked worktree of
+                      asrs without its own gets a git worktree of the main checkout's clone, so
+                      checkouts with different pins build side by side
   setup [--force]     build the oracle from a clean checkout, then run selftest and smoke.
                       Steps (each skipped when its inputs are unchanged, unless --force):
                         1. sync reference/AdvantageScope into target/oracle/upstream
                         2. npm ci --ignore-scripts there, then upstream's getLicenses.mjs and
                            tesseractLangDownload.mjs (the OCR data the real app loads at startup)
-                        3. download the Electron 39.2.7 binary
+                        3. download the pinned Electron binary
                         4. upstream's rolldown -c (real app bundles in upstream/bundles)
-                        5. emsdk 4.0.12 into the cache, then upstream's wasmCompile.mjs
+                        5. the pinned emsdk into the cache, then upstream's wasmCompile.mjs
                         6. npm ci for oracle/package.json in target/oracle/harness
                         7. esbuild the harness entry points into target/oracle/dist
   setup --from-pack <file> [--force]
@@ -160,6 +165,7 @@ pub(crate) struct Paths {
     pub(crate) cache: PathBuf,
     pub(crate) out: PathBuf,
     pub(crate) install: PathBuf,
+    pub(crate) pin: Pin,
 }
 
 impl Paths {
@@ -178,6 +184,7 @@ impl Paths {
             install: out.join("install.json"),
             out,
             cache,
+            pin: Pin::load(&root)?,
             root,
         })
     }
@@ -196,9 +203,13 @@ impl Paths {
 }
 
 pub fn run(args: &[String]) -> Result {
-    let paths = Paths::new()?;
     let rest = args.get(1..).unwrap_or_default();
+    if args.first().is_some_and(|a| a == "repin") {
+        return pin::repin(rest);
+    }
+    let paths = Paths::new()?;
     match args.first().map(String::as_str) {
+        Some("reference") if rest.is_empty() => pin::reference(&paths.root, &paths.pin),
         Some("setup") => setup_command(&paths, rest),
         Some("pack") => pack::pack(&paths, rest),
         Some("build") => build_harness(&paths),
@@ -317,7 +328,8 @@ fn setup(paths: &Paths, force: bool) -> Result {
 
     install_emsdk(paths, force)?;
     let wasm_inputs = format!(
-        "{EMSDK_VERSION}:{}",
+        "{}:{}",
+        paths.pin.emsdk,
         hash_bytes(&read(
             &paths
                 .upstream
@@ -387,7 +399,7 @@ pub(crate) fn install_electron(paths: &Paths, force: bool) -> Result {
         .and_then(|_| {
             fs::read_to_string(paths.upstream.join("node_modules/electron/dist/version")).ok()
         })
-        .is_some_and(|v| v.trim().trim_start_matches('v') == ELECTRON_VERSION);
+        .is_some_and(|v| v.trim().trim_start_matches('v') == paths.pin.electron);
     if force || !electron_ok {
         step("download Electron");
         exec(
@@ -432,13 +444,14 @@ pub(crate) fn finish_setup(paths: &Paths, force: bool, source: &str) -> Result {
 pub(crate) struct Install {
     pub(crate) upstream_commit: String,
     pub(crate) upstream_version: String,
+    pub(crate) electron: String,
 }
 
 fn write_install(paths: &Paths, source: &str) -> Result {
     let record = Json::object([
-        ("upstreamCommit", Json::string(UPSTREAM_COMMIT)),
+        ("upstreamCommit", Json::string(&paths.pin.commit)),
         ("upstreamVersion", Json::string(&upstream_version(paths)?)),
-        ("electron", Json::string(ELECTRON_VERSION)),
+        ("electron", Json::string(&paths.pin.electron)),
         ("source", Json::string(source)),
         ("host", Json::string(&host_tag())),
     ]);
@@ -464,14 +477,17 @@ pub(crate) fn installed(paths: &Paths) -> Result<Install> {
             .unwrap_or_default()
     };
     let (commit, electron) = (field("upstreamCommit"), field("electron"));
-    if commit != UPSTREAM_COMMIT || electron != ELECTRON_VERSION {
+    let pin = &paths.pin;
+    if commit != pin.commit || electron != pin.electron {
         return Err(format!(
-            "the installed oracle is upstream {commit:?} with Electron {electron:?}, but xtask pins {UPSTREAM_COMMIT} with Electron {ELECTRON_VERSION}; rerun `cargo xtask oracle setup`"
+            "the installed oracle is upstream {commit:?} with Electron {electron:?}, but parity/pin.toml pins {} with Electron {}; rerun `cargo xtask oracle setup`",
+            pin.commit, pin.electron
         ));
     }
     Ok(Install {
         upstream_commit: commit,
         upstream_version: field("upstreamVersion"),
+        electron,
     })
 }
 
@@ -489,48 +505,7 @@ pub(crate) fn upstream_version(paths: &Paths) -> Result<String> {
 }
 
 pub(crate) fn check_reference(paths: &Paths) -> Result {
-    let reference = &paths.reference;
-    let clone_hint = format!(
-        "  git clone {UPSTREAM_REPO} {dir}\n  git -C {dir} checkout {UPSTREAM_COMMIT}",
-        dir = reference.display()
-    );
-    if !reference.is_dir() {
-        return Err(format!(
-            "upstream checkout not found at {}; create it with\n{clone_hint}",
-            reference.display()
-        ));
-    }
-    let git = |args: &[&str]| -> Result<String> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(reference)
-            .args(args)
-            .output()
-            .map_err(|e| format!("running git: {e}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "{} is not a git checkout of upstream; create it with\n{clone_hint}",
-                reference.display()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    };
-    let head = git(&["rev-parse", "HEAD"])?;
-    if head != UPSTREAM_COMMIT {
-        return Err(format!(
-            "{} is at {head}, but the oracle is pinned to {UPSTREAM_COMMIT}; run\n  git -C {} checkout {UPSTREAM_COMMIT}",
-            reference.display(),
-            reference.display()
-        ));
-    }
-    let dirty = git(&["status", "--porcelain", "--untracked-files=no"])?;
-    if !dirty.is_empty() {
-        return Err(format!(
-            "{} has local modifications; the oracle must run upstream unmodified:\n{dirty}",
-            reference.display()
-        ));
-    }
-    Ok(())
+    pin::check_checkout(&paths.reference, &paths.pin.commit)
 }
 
 pub(crate) fn step(name: &str) {
@@ -560,32 +535,26 @@ fn install_emsdk(paths: &Paths, force: bool) -> Result {
         return Err("emsdk setup is only scripted for macOS and Linux so far".to_owned());
     }
     let emsdk = paths.emsdk();
+    let version = paths.pin.emsdk.as_str();
     if !emsdk.join("emsdk").exists() {
         step("clone emsdk");
         exec(
             Command::new("git")
-                .args([
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--branch",
-                    EMSDK_VERSION,
-                    EMSDK_REPO,
-                ])
+                .args(["clone", "--depth", "1", "--branch", version, EMSDK_REPO])
                 .arg(&emsdk),
         )?;
     }
-    let activated = emsdk.join(format!(".asrs-activated-{EMSDK_VERSION}"));
+    let activated = emsdk.join(format!(".asrs-activated-{version}"));
     if force || !activated.exists() || !emsdk.join("upstream/emscripten/emcc").exists() {
         step("emsdk install");
         exec(
             Command::new("./emsdk")
-                .args(["install", EMSDK_VERSION])
+                .args(["install", version])
                 .current_dir(&emsdk),
         )?;
         exec(
             Command::new("./emsdk")
-                .args(["activate", EMSDK_VERSION])
+                .args(["activate", version])
                 .current_dir(&emsdk),
         )?;
         fs::write(&activated, "").map_err(|e| e.to_string())?;
@@ -656,11 +625,12 @@ fn check_electron_version(paths: &Paths) -> Result {
         .output()
         .map_err(|e| format!("running Electron: {e}"))?;
     let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if version == ELECTRON_VERSION {
+    let pinned = &paths.pin.electron;
+    if version == *pinned {
         Ok(())
     } else {
         Err(format!(
-            "expected Electron {ELECTRON_VERSION}, runtime reports {version:?}"
+            "expected Electron {pinned}, runtime reports {version:?}"
         ))
     }
 }
@@ -733,7 +703,7 @@ fn print_env(paths: &Paths) -> Result {
     let path = |p: &Path| Json::string(&p.display().to_string());
     let env = Json::object([
         ("electron", path(&electron)),
-        ("electronVersion", Json::string(ELECTRON_VERSION)),
+        ("electronVersion", Json::string(&paths.pin.electron)),
         ("upstream", path(&paths.upstream)),
         ("dist", path(&paths.dist)),
         ("cache", path(&paths.cache)),

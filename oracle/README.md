@@ -1,12 +1,31 @@
 # Parity oracle
 
-Runs upstream AdvantageScope TypeScript, unmodified, inside Electron 39.2.7's own runtime
+Runs upstream AdvantageScope TypeScript, unmodified, inside upstream's own Electron runtime
 (`ELECTRON_RUN_AS_NODE=1`), so V8 math and ICU match the shipped app. The Rust side is
 compared against what this produces.
 
 Nothing here touches `reference/`. Setup copies it to `target/oracle/upstream` and builds there.
-Setup refuses to run unless `reference/AdvantageScope` is a clean checkout of the pinned commit
-`8fc5b89`.
+Setup refuses to run unless `reference/AdvantageScope` is a clean checkout of the pinned commit.
+
+## The pin
+
+`parity/pin.toml` holds the upstream commit asrs is a port of, with upstream's version, Electron and
+emsdk at that commit. xtask, CI (`cargo xtask pin --github-env`) and asrs-model's build script
+(`build_constants::VERSION`) read it.
+
+```sh
+cargo xtask pin                                # print it
+cargo xtask pin --check                        # compare it with upstream's files at that commit
+cargo xtask oracle repin <commit> [--dry-run]  # move it to what upstream has at another commit
+cargo xtask oracle reference                   # check the pinned commit out in reference/AdvantageScope
+```
+
+`repin` reads `package.json`, `package-lock.json` and `wasmCompile.mjs` from the clone's history,
+without touching its files, and writes only `parity/pin.toml`. It does not fetch.
+
+Each asrs checkout needs its own `reference/AdvantageScope`, since they may have different pins. In
+a linked worktree of asrs, `oracle reference` adds one as a git worktree of the main checkout's
+clone, in place of a link to it if there is one. In a checkout that has one, it moves it to the pin.
 
 ## Setup
 
@@ -18,7 +37,7 @@ cargo xtask oracle setup --force  # redo every step
 Needs `node`/`npm` (only used to run npm and build scripts), `git`, `bash` and network access.
 Steps: sync upstream into `target/oracle/upstream`, `npm ci --ignore-scripts`, upstream's
 `getLicenses.mjs` (the only postinstall step the bundles need), the Electron binary download,
-upstream's `rolldown -c`, emsdk 4.0.12 plus upstream's `wasmCompile.mjs`, `npm ci` for this
+upstream's `rolldown -c`, the pinned emsdk plus upstream's `wasmCompile.mjs`, `npm ci` for this
 package in `target/oracle/harness`, and the esbuild harness build into `target/oracle/dist`.
 It finishes by running `selftest` and `smoke`.
 
@@ -758,7 +777,7 @@ cargo xtask oracle dom <spec or fixture file>         # vector lines on stdout, 
 cargo xtask oracle gen dom/tabs/line-graph            # regenerate one committed vector
 ```
 
-Blink (Electron 39.2.7's Chromium) is the DOM of record: new fixtures run there, and jsdom is a
+Blink (the pinned Electron's Chromium) is the DOM of record: new fixtures run there, and jsdom is a
 local pre-check that families leave once they are flipped (`"backend": "jsdom"` in a spec marks
 one not flipped yet). The jsdom specifics below (`innerText`, text codecs, `jsdomError`) apply
 to that backend only.

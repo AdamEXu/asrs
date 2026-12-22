@@ -308,7 +308,7 @@ pub(crate) fn generate(paths: &Paths, args: &[String]) -> Result {
     let install = oracle::installed(paths)?;
     let current = Current {
         commit: install.upstream_commit.clone(),
-        electron: oracle::ELECTRON_VERSION.to_owned(),
+        electron: install.electron.clone(),
         environment: oracle::environment_policy(),
     };
     let mut stores = [
@@ -500,8 +500,8 @@ pub(crate) fn generate(paths: &Paths, args: &[String]) -> Result {
 /// harness dependency graph (`oracle/inputs.json`) and repository files alone.
 fn check_hashes(paths: &Paths, selected: &[&Vector<'_>], full: bool) -> Result {
     let current = Current {
-        commit: oracle::UPSTREAM_COMMIT.to_owned(),
-        electron: oracle::ELECTRON_VERSION.to_owned(),
+        commit: paths.pin.commit.clone(),
+        electron: paths.pin.electron.clone(),
         environment: oracle::environment_policy(),
     };
     let dir = paths.root.join("parity/vectors");
@@ -728,7 +728,7 @@ pub(crate) fn import_platform_vectors(
     let install = oracle::installed(paths)?;
     let current = Current {
         commit: install.upstream_commit.clone(),
-        electron: oracle::ELECTRON_VERSION.to_owned(),
+        electron: install.electron.clone(),
         environment: oracle::environment_policy(),
     };
     let mismatched = header_mismatches(remote, &current);
@@ -1338,7 +1338,7 @@ fn write_manifest(dir: &Path, install: &oracle::Install, manifest: Json) -> Resu
         ("format", Json::string("CVE-1")),
         ("upstreamCommit", Json::string(&install.upstream_commit)),
         ("upstreamVersion", Json::string(&install.upstream_version)),
-        ("electron", Json::string(oracle::ELECTRON_VERSION)),
+        ("electron", Json::string(&install.electron)),
         ("environment", oracle::environment_policy()),
     ]);
     let path = dir.join(MANIFEST);

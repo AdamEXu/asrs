@@ -371,7 +371,7 @@ fn build_manifest(
             "upstreamCommit",
             Json::string(&oracle::installed(paths)?.upstream_commit),
         ),
-        ("electron", Json::string(oracle::ELECTRON_VERSION)),
+        ("electron", Json::string(&paths.pin.electron)),
         ("generator", Json::string(generator)),
         ("inputs", Json::Number(lines.len() as f64)),
         ("files", Json::Number(total_ok as f64)),

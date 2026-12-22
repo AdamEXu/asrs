@@ -1,0 +1,6 @@
+# The upstream AdvantageScope commit asrs is a port of, and what that commit builds with.
+# Move it with `cargo xtask oracle repin <commit>`.
+commit = "8fc5b89fc93be5dba5a66005ea6111fa16594aa8"
+version = "27.0.0-alpha-6"
+electron = "39.2.7"
+emsdk = "4.0.12"

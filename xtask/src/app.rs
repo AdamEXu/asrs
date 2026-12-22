@@ -707,7 +707,7 @@ fn windows(paths: &Paths) -> Result {
             }
         }
     }
-    let version = oracle::ELECTRON_VERSION;
+    let version = &paths.pin.electron;
     let text = format!(
         "{{\"electron\":\"{version}\",\"records\":[\n{}\n]}}\n",
         records.join(",\n")
@@ -835,7 +835,7 @@ fn chrome(paths: &Paths, captures: Option<&Path>) -> Result {
     let record = fs::read_to_string(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let text = format!(
         "{{\"electron\":\"{}\",\"record\":{}}}\n",
-        oracle::ELECTRON_VERSION,
+        paths.pin.electron,
         record
             .replace("{\"name\":", "\n{\"name\":")
             .replace(",\"changes\":", "\n,\"changes\":")
