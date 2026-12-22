@@ -11,6 +11,21 @@ use crate::pack;
 pub(crate) const HOME_VARIABLE: &str = "ASRS_ORACLE_HOME";
 const MIN_FREE_GIB: u64 = 8;
 const KIB_PER_GIB: u64 = 1 << 20;
+const CONTENTS: &str = "contents";
+/// What the harness reads, apart from `node_modules` (too large to read on every run) and
+/// `docs/build` (`cargo xtask docs` replaces it).
+const CHECKED: &[&str] = &[
+    "bundledAssets",
+    "bundles",
+    "getLicenses.mjs",
+    "icons",
+    "package-lock.json",
+    "package.json",
+    "rolldown.config.mjs",
+    "src",
+    "tsconfig.json",
+    "www",
+];
 
 fn pin_name() -> String {
     format!(
@@ -76,26 +91,69 @@ pub(crate) fn install(
         eprintln!("==> shared oracle {}: up to date", dir.display());
     } else {
         eprintln!("==> shared oracle {}", dir.display());
+        // The sync from the reference checkout goes by size and time, so it can miss an edit.
+        if dir.join(CONTENTS).is_file() && check_contents(dir).is_err() {
+            eprintln!("  changed since it was set up; starting over");
+            let _ = fs::remove_file(&shared.install);
+            pack::clear_upstream(&shared.upstream)?;
+        }
         build(&shared)?;
+        let file = dir.join(CONTENTS);
+        fs::write(&file, contents(&shared.upstream)?)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
         oracle::write_install(&shared, source)?;
     }
     link(&shared.upstream, &paths.upstream)
 }
 
-/// A worktree's own record says nothing about a rebuild of the install it links to that is still
-/// running or has failed.
+/// A worktree's own record says nothing about the install it links to, which another worktree may
+/// be rebuilding, or have moved to another pin or edited.
 pub(crate) fn check_linked(paths: &Paths) -> Result {
     let Ok(target) = fs::read_link(&paths.upstream) else {
         return Ok(());
     };
     let record = target.with_file_name("install.json");
-    if record.is_file() {
+    if !record.is_file() {
+        return Err(format!(
+            "{} is missing, so the shared oracle is incomplete; if no other worktree is setting it up, run `cargo xtask oracle setup`",
+            record.display()
+        ));
+    }
+    oracle::read_install(&record)?;
+    let dir = record.parent().expect("the record is in a directory");
+    if dir.join(CONTENTS).is_file() {
+        check_contents(dir)?;
+    }
+    Ok(())
+}
+
+fn check_contents(dir: &Path) -> Result {
+    let recorded = fs::read_to_string(dir.join(CONTENTS)).unwrap_or_default();
+    if recorded == contents(&dir.join("upstream"))? {
         return Ok(());
     }
     Err(format!(
-        "{} is missing, so the shared oracle is incomplete; if no other worktree is setting it up, run `cargo xtask oracle setup`",
-        record.display()
+        "the shared oracle in {} was changed after it was set up; run `cargo xtask oracle setup` to rebuild it",
+        dir.display()
     ))
+}
+
+fn contents(upstream: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    for root in CHECKED {
+        let path = upstream.join(root);
+        if path.exists() {
+            oracle::collect_files(upstream, &path, &mut files)?;
+        }
+    }
+    files.retain(|f| !f.ends_with(".DS_Store"));
+    files.sort();
+    let mut list = String::new();
+    for file in files {
+        let hash = oracle::hash_bytes(&oracle::read(&upstream.join(&file))?);
+        list.push_str(&format!("{hash} {file}\n"));
+    }
+    Ok(list)
 }
 
 fn is_complete(shared: &Paths) -> bool {
@@ -104,6 +162,7 @@ fn is_complete(shared: &Paths) -> bool {
         && pack::BUILT
             .iter()
             .all(|f| shared.upstream.join(f).is_file())
+        && check_contents(&shared.out).is_ok()
 }
 
 fn lock(home: &Path) -> Result<File> {
@@ -157,6 +216,7 @@ fn check_free(dir: &Path, free_kib: u64) -> Result {
 }
 
 fn free_kib(dir: &Path) -> Result<u64> {
+    let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let existing = dir
         .ancestors()
         .find(|d| d.exists())
@@ -204,6 +264,7 @@ mod tests {
     #[test]
     fn free_space_of_a_directory_not_created_yet_is_its_volumes() {
         assert!(free_kib(&std::env::temp_dir().join("asrs-none/a/b")).unwrap() > 0);
+        assert!(free_kib(Path::new("asrs-none/relative")).unwrap() > 0);
     }
 }
 
@@ -331,6 +392,57 @@ mod install_tests {
         })
         .unwrap();
         assert!(oracle::installed(&b).is_ok());
+    }
+
+    #[test]
+    fn an_edited_shared_install_is_refused_and_built_from_scratch() {
+        let scratch = Scratch::new("edited");
+        let (a, b) = (scratch.checkout("a"), scratch.checkout("b"));
+        for paths in [&a, &b] {
+            install(paths, &scratch.pin(), false, "build", fake_build).unwrap();
+            oracle::write_install(paths, "build").unwrap();
+        }
+        fs::write(a.upstream.join("src/.DS_Store"), "x").unwrap();
+        assert!(oracle::installed(&b).is_ok());
+
+        fs::write(a.upstream.join("src/added.ts"), "x").unwrap();
+        let error = oracle::installed(&b).err().unwrap();
+        assert!(error.contains("was changed"), "{error}");
+        install(&b, &scratch.pin(), false, "build", |shared| {
+            assert!(!shared.upstream.join("src").exists());
+            fake_build(shared)
+        })
+        .unwrap();
+        assert!(oracle::installed(&a).is_ok());
+
+        fs::write(a.upstream.join("bundles/hub.js"), "edited").unwrap();
+        assert!(oracle::installed(&b).is_err());
+    }
+
+    #[test]
+    fn a_link_to_an_install_that_moved_to_another_pin_is_refused() {
+        let scratch = Scratch::new("moved");
+        let (a, b) = (scratch.checkout("a"), scratch.checkout("b"));
+        fake_build(&a).unwrap();
+        link(&a.upstream, &b.upstream).unwrap();
+        for paths in [&a, &b] {
+            oracle::write_install(paths, "build").unwrap();
+        }
+        assert!(oracle::installed(&b).is_ok());
+        let record = fs::read_to_string(&a.install).unwrap();
+        fs::write(&a.install, record.replace(oracle::UPSTREAM_COMMIT, "0")).unwrap();
+        assert!(oracle::installed(&b).is_err());
+    }
+
+    #[test]
+    fn bundlers_get_the_upstream_path_without_the_link() {
+        let scratch = Scratch::new("real");
+        let paths = scratch.checkout("a");
+        install(&paths, &scratch.pin(), false, "build", fake_build).unwrap();
+        assert_eq!(
+            paths.real_upstream(),
+            fs::canonicalize(scratch.pin().join("upstream")).unwrap()
+        );
     }
 
     #[test]

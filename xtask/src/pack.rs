@@ -234,7 +234,7 @@ fn is_pack_path(path: &Path) -> bool {
 
 /// Removes everything in the upstream copy except `node_modules`, which `npm ci` reuses when
 /// the lockfile is unchanged.
-fn clear_upstream(upstream: &Path) -> Result {
+pub(crate) fn clear_upstream(upstream: &Path) -> Result {
     if !upstream.exists() {
         return Ok(());
     }

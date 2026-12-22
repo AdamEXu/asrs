@@ -82,7 +82,7 @@ fn reference(paths: &Paths, scenes: &[String]) -> Result {
     oracle::step("build 3D harness");
     let status = Command::new("node")
         .arg(paths.oracle_src.join("field3d/build.mjs"))
-        .arg(&paths.upstream)
+        .arg(paths.real_upstream())
         .arg(&paths.harness)
         .arg(&out)
         .status()
@@ -105,7 +105,7 @@ fn reference(paths: &Paths, scenes: &[String]) -> Result {
         .arg(scenes_dir(paths))
         .arg(&ref_dir)
         .args(scenes)
-        .env("ORACLE_UPSTREAM_DIR", &paths.upstream)
+        .env("ORACLE_UPSTREAM_DIR", paths.real_upstream())
         .env_remove("ELECTRON_RUN_AS_NODE");
     oracle::pin_environment(&mut command, oracle::DEFAULT_ZONE);
     let status = command

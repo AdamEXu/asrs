@@ -200,6 +200,15 @@ impl Paths {
         }
     }
 
+    /// The upstream copy without links in its path, for esbuild: it resolves the links in relative
+    /// imports only, so through a link it bundles a module twice, each copy with its own state.
+    pub(crate) fn real_upstream(&self) -> PathBuf {
+        if cfg!(windows) {
+            return self.upstream.clone();
+        }
+        fs::canonicalize(&self.upstream).unwrap_or_else(|_| self.upstream.clone())
+    }
+
     fn emsdk(&self) -> PathBuf {
         self.cache.join("emsdk")
     }
@@ -487,13 +496,19 @@ pub(crate) fn write_install(paths: &Paths, source: &str) -> Result {
 /// The installed oracle, refused unless it was set up for the pinned upstream commit and
 /// Electron version.
 pub(crate) fn installed(paths: &Paths) -> Result<Install> {
-    let text = fs::read_to_string(&paths.install).map_err(|_| {
+    let install = read_install(&paths.install)?;
+    oracle_home::check_linked(paths)?;
+    Ok(install)
+}
+
+pub(crate) fn read_install(file: &Path) -> Result<Install> {
+    let text = fs::read_to_string(file).map_err(|_| {
         format!(
             "{} is missing; run `cargo xtask oracle setup` (or `setup --from-pack <file>`)",
-            paths.install.display()
+            file.display()
         )
     })?;
-    let record = json::parse(&text).map_err(|e| format!("{}: {e}", paths.install.display()))?;
+    let record = json::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
     let field = |key: &str| {
         record
             .get(key)
@@ -504,10 +519,10 @@ pub(crate) fn installed(paths: &Paths) -> Result<Install> {
     let (commit, electron) = (field("upstreamCommit"), field("electron"));
     if commit != UPSTREAM_COMMIT || electron != ELECTRON_VERSION {
         return Err(format!(
-            "the installed oracle is upstream {commit:?} with Electron {electron:?}, but xtask pins {UPSTREAM_COMMIT} with Electron {ELECTRON_VERSION}; rerun `cargo xtask oracle setup`"
+            "{}: the installed oracle is upstream {commit:?} with Electron {electron:?}, but xtask pins {UPSTREAM_COMMIT} with Electron {ELECTRON_VERSION}; rerun `cargo xtask oracle setup`",
+            file.display()
         ));
     }
-    oracle_home::check_linked(paths)?;
     Ok(Install {
         upstream_commit: commit,
         upstream_version: field("upstreamVersion"),
@@ -652,7 +667,7 @@ pub(crate) fn build_harness_with(paths: &Paths, configure: impl FnOnce(&mut Comm
     command
         .arg(paths.oracle_src.join("build.mjs"))
         .arg("--upstream")
-        .arg(&paths.upstream)
+        .arg(paths.real_upstream())
         .arg("--harness")
         .arg(&paths.harness)
         .arg("--out")
@@ -861,7 +876,7 @@ fn normalize_newlines(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn collect_files(base: &Path, path: &Path, out: &mut Vec<String>) -> Result {
+pub(crate) fn collect_files(base: &Path, path: &Path, out: &mut Vec<String>) -> Result {
     let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.is_file() {
         let rel = path.strip_prefix(base).expect("path is under base");

@@ -1307,7 +1307,7 @@ fn build_host_bundle(paths: &Paths) -> Result {
         Command::new("node")
             .arg(paths.oracle_src.join("host/build.mjs"))
             .arg("--upstream")
-            .arg(&paths.upstream)
+            .arg(paths.real_upstream())
             .arg("--harness")
             .arg(&paths.harness)
             .arg("--out")

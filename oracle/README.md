@@ -57,7 +57,11 @@ each other's build. Setups that share a home wait for each other.
   refuses any other link. A worktree with its own `target/oracle/upstream` directory is refused
   when the variable is set; remove the directory first.
 - `setup --force` rebuilds the shared install in place, under every worktree that is using it.
-  Until it is complete again, `gen` and `corpus gen` refuse to start in all of them.
+  Until it is complete again, `gen` and `corpus gen` refuse to start in all of them. Do not use
+  it while another worktree is running the oracle.
+- Do not edit the shared upstream copy. Setup records a hash of each file the harness reads there,
+  apart from `node_modules` and `docs/build`. After a change, `gen`, `corpus gen`, `coverage` and
+  `pack` refuse to run, and the next setup rebuilds the copy from the reference checkout.
 - `cargo xtask docs` copies its build into the shared upstream copy, where the last one wins.
 - `ASRS_CACHE` must also be set for the other xtask commands and the tests that read the cache
   when the main checkout's `target/` is a symlink to a disk that is not mounted.
