@@ -33,6 +33,59 @@ Setup ends by writing `target/oracle/install.json` (upstream commit, Electron ve
 it was built or unpacked, and the host). `gen` and `corpus gen` refuse to run unless that
 record matches the commit and Electron version xtask pins.
 
+### One install for every worktree
+
+An install is about 600 MB and its downloads 2 GB, so worktrees on one machine can share both.
+Name a home for the installs and a cache on a disk with room, then run setup in each worktree:
+
+```sh
+export ASRS_ORACLE_HOME="$HOME/asrs-build/oracle-home"
+export ASRS_CACHE="$HOME/asrs-build/cache"
+cargo xtask oracle setup
+```
+
+The first setup builds `$ASRS_ORACLE_HOME/<commit>-electron-<version>` (the upstream copy with
+its packages and bundles, and the Electron binary) from `reference/AdvantageScope`. Every setup
+links that install to the worktree's `target/oracle/upstream`. Later ones find it complete, so
+they need no reference checkout and only build the worktree's own harness and `dist`: those
+come from the worktree's `oracle/` folder, so branches with different harness code never see
+each other's build. Setups that share a home wait for each other.
+
+- After a pin move, setup builds the new pin's install beside the old one and relinks this
+  worktree only. Trash an old pin's directory once no worktree uses it.
+- Without the variable, setup follows an existing link if it is the current pin's install and
+  refuses any other link. A worktree with its own `target/oracle/upstream` directory is refused
+  when the variable is set; remove the directory first.
+- `setup --force` rebuilds the shared install in place, under every worktree that is using it.
+  Until it is complete again, `gen` and `corpus gen` refuse to start in all of them. Do not use
+  it while another worktree is running the oracle.
+- Do not edit the shared upstream copy. Setup records a hash of each file the harness reads there,
+  apart from `node_modules` and `docs/build`. After a change, `gen`, `corpus gen`, `coverage` and
+  `pack` refuse to run, and the next setup rebuilds the copy from the reference checkout.
+- `cargo xtask docs` copies its build into the shared upstream copy, where the last one wins.
+- `ASRS_CACHE` must also be set for the other xtask commands and the tests that read the cache
+  when the main checkout's `target/` is a symlink to a disk that is not mounted.
+
+`oracle setup` and the parity build of `cargo xtask pixel` refuse to start with less than 8 GiB
+free.
+
+Two things on such a machine are used by one worktree at a time. Each has a lock directory in
+the common git directory, which every worktree sees; `mkdir` fails while another holds it:
+
+```sh
+git_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
+mkdir "$git_dir/asrs-merge.lock" && git branch --show-current > "$git_dir/asrs-merge.lock/owner"
+```
+
+- `asrs-merge.lock`: held while merging into the main or step branch.
+- `asrs-pixel.lock`: held for a whole `cargo xtask pixel` session, build and runs, with
+  `CARGO_TARGET_DIR="$HOME/asrs-build/pixel-target"`. That parity build is about 12 GB, so
+  worktrees share it, and a second one would replace the `asrs` binary under the first one's
+  run.
+
+Retry every minute while a lock is held. If it is more than two hours old and its owner is gone,
+report it instead of breaking it. Release it by removing its `owner` file and then the directory.
+
 ### Other hosts: packs
 
 emsdk setup is scripted for macOS and Linux only, and the WASM indexer and JS bundles are

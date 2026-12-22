@@ -82,7 +82,7 @@ fn reference(paths: &Paths, scenes: &[String]) -> Result {
     oracle::step("build 3D harness");
     let status = Command::new("node")
         .arg(paths.oracle_src.join("field3d/build.mjs"))
-        .arg(&paths.upstream)
+        .arg(paths.real_upstream())
         .arg(&paths.harness)
         .arg(&out)
         .status()

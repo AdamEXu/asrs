@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 
 use asrs_parity::json::{self, Json};
 
-use crate::{Result, canvas, coverage, dom, historical, pack, vectors, workspace_root};
+use crate::{
+    Result, canvas, coverage, dom, historical, oracle_home, pack, vectors, workspace_root,
+};
 
 pub(crate) const ELECTRON_VERSION: &str = "39.2.7";
 pub(crate) const EMSDK_VERSION: &str = "4.0.12";
@@ -33,6 +35,11 @@ commands:
                       install from an `oracle pack` archive instead of building: unpack the
                       upstream copy (bundles and WASM included), then steps 2 (npm ci only),
                       3, 6 and 7. Needs no reference checkout, emsdk or rolldown.
+                      With $ASRS_ORACLE_HOME set, both forms keep steps 1 to 5 in one install per
+                      pin under that directory and link it to target/oracle/upstream, so every
+                      worktree uses the same one; a complete install is linked without a reference
+                      checkout. The harness (steps 6 and 7) stays in the worktree. Setup refuses
+                      to start with less than 8 GiB free.
   pack [--out <file>] write the built upstream copy (without node_modules) to
                       target/oracle/pack.tar.zst for `setup --from-pack` on another host
   build               rebuild only the harness bundles (step 7)
@@ -182,6 +189,26 @@ impl Paths {
         })
     }
 
+    /// These paths with the upstream copy and its records in `dir`.
+    pub(crate) fn shared(&self, dir: &Path) -> Self {
+        Self {
+            upstream: dir.join("upstream"),
+            stamps: dir.join("stamps"),
+            install: dir.join("install.json"),
+            out: dir.to_path_buf(),
+            ..self.clone()
+        }
+    }
+
+    /// The upstream copy without links in its path, for esbuild: it resolves the links in relative
+    /// imports only, so through a link it bundles a module twice, each copy with its own state.
+    pub(crate) fn real_upstream(&self) -> PathBuf {
+        if cfg!(windows) {
+            return self.upstream.clone();
+        }
+        fs::canonicalize(&self.upstream).unwrap_or_else(|_| self.upstream.clone())
+    }
+
     fn emsdk(&self) -> PathBuf {
         self.cache.join("emsdk")
     }
@@ -262,16 +289,37 @@ fn setup_command(paths: &Paths, args: &[String]) -> Result {
             }
         }
     }
-    match from_pack {
-        Some(file) => pack::setup_from_pack(paths, &file, force),
-        None => setup(paths, force),
+    let shared = oracle_home::shared_dir(paths)?;
+    oracle_home::require_free_space(&[
+        &paths.out,
+        &paths.cache,
+        shared.as_deref().unwrap_or(&paths.out),
+    ])?;
+    let source = if from_pack.is_some() { "pack" } else { "build" };
+    let install_upstream = |paths: &Paths| match &from_pack {
+        Some(file) => pack::install_upstream(paths, file, force),
+        None => build_upstream(paths, force),
+    };
+    match shared {
+        Some(dir) => oracle_home::install(paths, &dir, force, source, install_upstream)?,
+        None => install_upstream(paths)?,
     }
+    finish_setup(paths, force, source)
 }
 
-fn setup(paths: &Paths, force: bool) -> Result {
+pub(crate) fn create_cache(paths: &Paths) -> Result {
+    fs::create_dir_all(&paths.cache).map_err(|e| {
+        format!(
+            "{}: {e}; set ASRS_CACHE to a directory for the downloads",
+            paths.cache.display()
+        )
+    })
+}
+
+fn build_upstream(paths: &Paths, force: bool) -> Result {
     check_reference(paths)?;
-    fs::create_dir_all(&paths.stamps).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&paths.cache).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&paths.stamps).map_err(|e| format!("{}: {e}", paths.stamps.display()))?;
+    create_cache(paths)?;
     let _ = fs::remove_file(&paths.install);
 
     step("sync upstream");
@@ -336,9 +384,7 @@ fn setup(paths: &Paths, force: bool) -> Result {
                 .args(["-c", &script])
                 .current_dir(&paths.upstream),
         )
-    })?;
-
-    finish_setup(paths, force, "build")
+    })
 }
 
 pub(crate) fn install_upstream_packages(paths: &Paths, force: bool) -> Result {
@@ -403,7 +449,8 @@ pub(crate) fn install_electron(paths: &Paths, force: bool) -> Result {
 
 /// Harness install, build and self checks shared by both setup paths. The install record is
 /// written last, so an interrupted setup leaves none behind.
-pub(crate) fn finish_setup(paths: &Paths, force: bool, source: &str) -> Result {
+fn finish_setup(paths: &Paths, force: bool, source: &str) -> Result {
+    let _ = fs::remove_file(&paths.install);
     fs::create_dir_all(&paths.harness).map_err(|e| e.to_string())?;
     for file in ["package.json", "package-lock.json"] {
         fs::copy(paths.oracle_src.join(file), paths.harness.join(file))
@@ -434,7 +481,7 @@ pub(crate) struct Install {
     pub(crate) upstream_version: String,
 }
 
-fn write_install(paths: &Paths, source: &str) -> Result {
+pub(crate) fn write_install(paths: &Paths, source: &str) -> Result {
     let record = Json::object([
         ("upstreamCommit", Json::string(UPSTREAM_COMMIT)),
         ("upstreamVersion", Json::string(&upstream_version(paths)?)),
@@ -449,13 +496,19 @@ fn write_install(paths: &Paths, source: &str) -> Result {
 /// The installed oracle, refused unless it was set up for the pinned upstream commit and
 /// Electron version.
 pub(crate) fn installed(paths: &Paths) -> Result<Install> {
-    let text = fs::read_to_string(&paths.install).map_err(|_| {
+    let install = read_install(&paths.install)?;
+    oracle_home::check_linked(paths)?;
+    Ok(install)
+}
+
+pub(crate) fn read_install(file: &Path) -> Result<Install> {
+    let text = fs::read_to_string(file).map_err(|_| {
         format!(
             "{} is missing; run `cargo xtask oracle setup` (or `setup --from-pack <file>`)",
-            paths.install.display()
+            file.display()
         )
     })?;
-    let record = json::parse(&text).map_err(|e| format!("{}: {e}", paths.install.display()))?;
+    let record = json::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
     let field = |key: &str| {
         record
             .get(key)
@@ -466,7 +519,8 @@ pub(crate) fn installed(paths: &Paths) -> Result<Install> {
     let (commit, electron) = (field("upstreamCommit"), field("electron"));
     if commit != UPSTREAM_COMMIT || electron != ELECTRON_VERSION {
         return Err(format!(
-            "the installed oracle is upstream {commit:?} with Electron {electron:?}, but xtask pins {UPSTREAM_COMMIT} with Electron {ELECTRON_VERSION}; rerun `cargo xtask oracle setup`"
+            "{}: the installed oracle is upstream {commit:?} with Electron {electron:?}, but xtask pins {UPSTREAM_COMMIT} with Electron {ELECTRON_VERSION}; rerun `cargo xtask oracle setup`",
+            file.display()
         ));
     }
     Ok(Install {
@@ -613,7 +667,7 @@ pub(crate) fn build_harness_with(paths: &Paths, configure: impl FnOnce(&mut Comm
     command
         .arg(paths.oracle_src.join("build.mjs"))
         .arg("--upstream")
-        .arg(&paths.upstream)
+        .arg(paths.real_upstream())
         .arg("--harness")
         .arg(&paths.harness)
         .arg("--out")
@@ -640,6 +694,8 @@ pub(crate) fn oracle_command_in(paths: &Paths, entry: &str, zone: &str) -> Resul
     command
         .arg(bundle)
         .env("ELECTRON_RUN_AS_NODE", "1")
+        // Some generators find the checkout from this path, so it must be the one inside it.
+        .env("ORACLE_UPSTREAM_DIR", &paths.upstream)
         .env("ASRS_CACHE", &paths.cache);
     pin_environment(&mut command, zone);
     Ok(command)
@@ -822,7 +878,7 @@ fn normalize_newlines(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn collect_files(base: &Path, path: &Path, out: &mut Vec<String>) -> Result {
+pub(crate) fn collect_files(base: &Path, path: &Path, out: &mut Vec<String>) -> Result {
     let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.is_file() {
         let rel = path.strip_prefix(base).expect("path is under base");

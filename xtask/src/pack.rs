@@ -11,6 +11,11 @@ const PACK_FORMAT: f64 = 1.0;
 const PACK_INFO: &str = "asrs-oracle-pack.json";
 const PACK_ROOT: &str = "upstream";
 const ZSTD_LEVEL: i32 = 12;
+pub(crate) const BUILT: &[&str] = &[
+    "bundles/hub.js",
+    "bundles/wpilogIndexer.wasm",
+    "src/licenses.json",
+];
 
 pub(crate) fn pack(paths: &Paths, args: &[String]) -> Result {
     let out = match args {
@@ -19,11 +24,7 @@ pub(crate) fn pack(paths: &Paths, args: &[String]) -> Result {
         _ => return Err("usage: cargo xtask oracle pack [--out <file>]".to_owned()),
     };
     let install = oracle::installed(paths)?;
-    for built in [
-        "bundles/hub.js",
-        "bundles/wpilogIndexer.wasm",
-        "src/licenses.json",
-    ] {
+    for built in BUILT {
         if !paths.upstream.join(built).is_file() {
             return Err(format!(
                 "{} is missing; run `cargo xtask oracle setup` before packing",
@@ -127,7 +128,7 @@ fn append_tree<W: std::io::Write>(
     Ok(())
 }
 
-pub(crate) fn setup_from_pack(paths: &Paths, file: &Path, force: bool) -> Result {
+pub(crate) fn install_upstream(paths: &Paths, file: &Path, force: bool) -> Result {
     let open = || -> Result<tar::Archive<zstd::stream::Decoder<'static, BufReader<File>>>> {
         let reader = File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
         let decoder = zstd::stream::Decoder::new(reader).map_err(|e| format!("zstd: {e}"))?;
@@ -175,10 +176,9 @@ pub(crate) fn setup_from_pack(paths: &Paths, file: &Path, force: bool) -> Result
         eprintln!("  {skipped_links} symlinks skipped (Lite build trees, not used by the oracle)");
     }
 
-    fs::create_dir_all(&paths.cache).map_err(|e| format!("{}: {e}", paths.cache.display()))?;
+    oracle::create_cache(paths)?;
     oracle::install_upstream_packages(paths, force)?;
-    oracle::install_electron(paths, force)?;
-    oracle::finish_setup(paths, force, "pack")
+    oracle::install_electron(paths, force)
 }
 
 fn check_pack_info<R: Read>(archive: &mut tar::Archive<R>, file: &Path) -> Result {
@@ -234,7 +234,7 @@ fn is_pack_path(path: &Path) -> bool {
 
 /// Removes everything in the upstream copy except `node_modules`, which `npm ci` reuses when
 /// the lockfile is unchanged.
-fn clear_upstream(upstream: &Path) -> Result {
+pub(crate) fn clear_upstream(upstream: &Path) -> Result {
     if !upstream.exists() {
         return Ok(());
     }
