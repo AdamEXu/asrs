@@ -2,7 +2,7 @@ use std::fs;
 
 use asrs_parity::cve1::Value;
 use asrs_parity::json::Json;
-use asrs_parity::vectors::{Record, check_local_records};
+use asrs_parity::vectors::{self, Record, check_local_records};
 use asrs_parity::{diff, record_vectors};
 
 #[path = "../../asrs-cli/src/wpilog.rs"]
@@ -50,8 +50,163 @@ fn compare_fields(actual: &Json, record: &Record, keys: &[&str], case: &str) -> 
     Ok(())
 }
 
+/// The corpus is recorded at the pin, whose index range counts schema records. For each case that
+/// upstream 6849fe15 (#591) changes: the recorded `index.min`, then the one `wpilogIndexer.c`
+/// returns with that commit, as bits. A pin that includes it makes this table obsolete.
+const SCHEMA_RANGE_FIX: &[(&str, u64, u64)] = &[
+    (
+        "payload/photon/optional-vla",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/photon/pipeline-result",
+        0x0000000000000000,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/photon/random-0",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/photon/random-1",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/proto/control-data",
+        0x3f95810624dd2f1a,
+        0x3faf3b645a1cac08,
+    ),
+    (
+        "payload/proto/descriptors",
+        0x3f95810624dd2f1a,
+        0x3faf3b645a1cac08,
+    ),
+    (
+        "payload/proto/dup-descriptor",
+        0x3f95810624dd2f1a,
+        0x3faf3b645a1cac08,
+    ),
+    (
+        "payload/proto/everything",
+        0x3f95810624dd2f1a,
+        0x3fa4fdf3b645a1ca,
+    ),
+    (
+        "payload/proto/malformed",
+        0x3f95810624dd2f1a,
+        0x3fa4fdf3b645a1ca,
+    ),
+    (
+        "payload/proto/proto2",
+        0x3f95810624dd2f1a,
+        0x3fa4fdf3b645a1ca,
+    ),
+    (
+        "payload/proto/wpilib",
+        0x3f95810624dd2f1a,
+        0x3fc72b020c49ba5e,
+    ),
+    (
+        "payload/struct/arrays",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/struct/bitfields",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/struct/enums",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/struct/integer-names",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/struct/odd-length",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/struct/primitives",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/struct/random-0",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/struct/random-1",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/struct/random-2",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/struct/schema-variants",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+    (
+        "payload/struct/wpilib",
+        0x3f50624dd2f1a9fc,
+        0x3f95810624dd2f1a,
+    ),
+];
+
+fn with_schema_range_fix(record: &Record, case: &str) -> Result<Record, String> {
+    let mut record = record.clone();
+    let Some(&(_, recorded, fixed)) = SCHEMA_RANGE_FIX.iter().find(|(name, ..)| *name == case)
+    else {
+        return Ok(record);
+    };
+    let bits = |bits: u64| Json::object([("n", Json::string(&format!("{bits:016x}")))]);
+    let min = json_field_mut(&mut record.json, "index")
+        .and_then(|index| json_field_mut(index, "min"))
+        .ok_or_else(|| format!("{case}: no index.min"))?;
+    compare(
+        min,
+        &bits(recorded),
+        &format!("{case}: superseded index.min"),
+    )?;
+    *min = bits(fixed);
+    Ok(record)
+}
+
+fn json_field_mut<'a>(json: &'a mut Json, key: &str) -> Option<&'a mut Json> {
+    let Json::Object(fields) = json else {
+        return None;
+    };
+    let (_, value) = fields.iter_mut().find(|(name, _)| name.eq_str(key))?;
+    Some(value)
+}
+
+#[test]
+fn schema_range_fix_cases_are_in_the_corpus() {
+    let records = vectors::load("wpilog/corpus").unwrap_or_else(|e| panic!("{e}"));
+    let found = records
+        .iter()
+        .filter_map(|record| record.string("case"))
+        .filter(|case| SCHEMA_RANGE_FIX.iter().any(|(name, ..)| name == case))
+        .count();
+    assert_eq!(found, SCHEMA_RANGE_FIX.len());
+}
+
 record_vectors!(corpus, "wpilog/corpus", |record: &Record| {
     let case = record.string("case").unwrap_or_default();
+    let record = &with_schema_range_fix(record, &case)?;
     let bytes = hex_bytes(
         record
             .field("bytes")
