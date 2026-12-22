@@ -264,8 +264,9 @@ pub(crate) fn reference(root: &Path, pin: &Pin) -> Result {
     let repository = upstream_repository(root)?;
     resolve(&repository, &pin.commit)?;
     if dir.is_symlink() || !dir.exists() {
-        let repository =
-            fs::canonicalize(&repository).map_err(|e| format!("{}: {e}", repository.display()))?;
+        let repository = fs::canonicalize(&repository)
+            .map(git_path)
+            .map_err(|e| format!("{}: {e}", repository.display()))?;
         if dir.is_symlink() {
             fs::remove_file(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
@@ -333,7 +334,7 @@ fn upstream_repository(root: &Path) -> Result<PathBuf> {
     [Some(root.to_path_buf()), cache::main_checkout(root)]
         .into_iter()
         .flatten()
-        .map(|checkout| checkout.join(REFERENCE))
+        .map(|checkout| git_path(checkout).join(REFERENCE))
         .find(|dir| is_checkout(dir))
         .ok_or_else(|| {
             format!(
@@ -341,6 +342,15 @@ fn upstream_repository(root: &Path) -> Result<PathBuf> {
                 dir = root.join(REFERENCE).display()
             )
         })
+}
+
+/// `fs::canonicalize` returns `\\?\C:\...` on Windows, which git does not take as a directory.
+fn git_path(path: PathBuf) -> PathBuf {
+    path.to_str()
+        .and_then(|p| p.strip_prefix(r"\\?\"))
+        .filter(|p| p.as_bytes().get(1) == Some(&b':'))
+        .map(PathBuf::from)
+        .unwrap_or(path)
 }
 
 fn resolve(repository: &Path, commit: &str) -> Result<String> {
@@ -630,6 +640,17 @@ mod tests {
             fs::read_to_string(dir.join("package.json")).unwrap(),
             package("27.0.0-alpha-6")
         );
+    }
+
+    #[test]
+    fn git_gets_plain_windows_paths() {
+        for (path, plain) in [
+            (r"\\?\C:\asrs", r"C:\asrs"),
+            (r"\\?\UNC\host\asrs", r"\\?\UNC\host\asrs"),
+            ("/home/asrs", "/home/asrs"),
+        ] {
+            assert_eq!(git_path(PathBuf::from(path)), PathBuf::from(plain));
+        }
     }
 
     fn linked_worktree(main: &Scratch, name: &str) -> Scratch {
