@@ -694,6 +694,8 @@ pub(crate) fn oracle_command_in(paths: &Paths, entry: &str, zone: &str) -> Resul
     command
         .arg(bundle)
         .env("ELECTRON_RUN_AS_NODE", "1")
+        // Some generators find the checkout from this path, so it must be the one inside it.
+        .env("ORACLE_UPSTREAM_DIR", &paths.upstream)
         .env("ASRS_CACHE", &paths.cache);
     pin_environment(&mut command, zone);
     Ok(command)
