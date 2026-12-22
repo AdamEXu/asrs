@@ -683,6 +683,8 @@ fn option_values(args: &[String], names: &[&str]) -> Vec<String> {
                 values.extend(iter.next().cloned());
             } else if let Some(value) = arg.strip_prefix(&format!("{name}=")) {
                 values.push(value.to_owned());
+            } else if let Some(value) = arg.strip_prefix(name).filter(|_| !name.starts_with("--")) {
+                values.push(value.to_owned());
             }
         }
     }
@@ -985,16 +987,22 @@ fn record(args: &[String]) -> Result {
             unfinished.len()
         );
     }
+    let ignored = ["--include-ignored", "--ignored"];
+    let ignored = args.iter().copied().find(|a| ignored.contains(a));
     let mut alone = BTreeMap::new();
     for name in unfinished {
-        let (status, one) = logged(&[name, "--exact", "--include-ignored"], &selected)?;
-        let passed = status.success() && one.get(name) == Some(&Verdict::Passed);
-        explained |= !passed;
-        let verdict = if passed {
-            Verdict::Passed
-        } else {
-            Verdict::Failed
+        let one: Vec<&str> = [name.as_str(), "--exact"]
+            .into_iter()
+            .chain(ignored)
+            .collect();
+        let (status, one) = logged(&one, &selected)?;
+        let (verdict, died) = match one.get(name) {
+            Some(Verdict::Failed) => (Verdict::Failed, status.code() != Some(101)),
+            Some(verdict) if status.success() => (*verdict, false),
+            _ => (Verdict::Failed, true),
         };
+        // A test that only fails is not what ended the process, and may be listed.
+        explained |= died;
         alone.insert(name.clone(), verdict);
     }
     verdicts.extend(alone);
@@ -1189,6 +1197,20 @@ mod tests {
     }
 
     #[test]
+    fn features_are_read_however_cargo_takes_them() {
+        for args in [
+            &["--features", "a"][..],
+            &["--features=a"],
+            &["-F", "a"],
+            &["-F=a"],
+            &["-Fa"],
+        ] {
+            assert_eq!(option_values(&strings(args), &["--features", "-F"]), ["a"]);
+        }
+        assert!(option_values(&strings(&["--features-x"]), &["--features", "-F"]).is_empty());
+    }
+
+    #[test]
     fn a_failure_no_test_explains_cannot_be_listed() {
         let mut run = sample(LINUX);
         run.problems.push("p lib died".to_owned());
@@ -1380,6 +1402,20 @@ mod tests {
     const ABORTS: &str = r#"
         #[test] fn aborts() { std::process::abort() }
         #[test] fn slow() { std::thread::sleep(std::time::Duration::from_millis(300)) }
+        #[test] #[ignore] fn unfinished() { panic!() }
+    "#;
+    const COMPANY: &str = r#"
+        use std::{sync::atomic::{AtomicBool, Ordering::SeqCst}, thread::sleep, time::Duration};
+        static FAILING: AtomicBool = AtomicBool::new(false);
+        #[test] fn fails() {
+            FAILING.store(true, SeqCst);
+            sleep(Duration::from_secs(1));
+            panic!()
+        }
+        #[test] fn aborts_in_company() {
+            sleep(Duration::from_millis(300));
+            if FAILING.load(SeqCst) { std::process::abort() }
+        }
     "#;
     const EXITS: &str = "#[test] fn leaves() { std::process::exit(0) }";
 
@@ -1394,6 +1430,7 @@ mod tests {
             ("tests/gated.rs", "#[test] fn inside() { panic!() }"),
             ("tests/aborts.rs", ABORTS),
             ("tests/exits.rs", EXITS),
+            ("tests/company.rs", COMPANY),
         ] {
             let path = dir.0.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1410,12 +1447,14 @@ mod tests {
             id("lib", Some("bad")),
             id("lib", Some("wrong_panic")),
             id("test aborts", Some("aborts")),
+            id("test company", Some("fails")),
             id("test custom", None),
             id("test exits", Some("leaves")),
         ];
 
-        let plain = run(&[]);
-        assert_eq!(plain.problems, Vec::<String>::new());
+        let plain = run(&["--", "--test-threads", "2"]);
+        assert_eq!(plain.problems.len(), 1, "{:?}", plain.problems);
+        assert!(plain.problems[0].starts_with("p test company ended with"));
         let failed = plain
             .verdicts
             .iter()
@@ -1429,6 +1468,10 @@ mod tests {
         assert_eq!(
             plain.verdicts[&id("test aborts", Some("slow"))],
             Verdict::Passed
+        );
+        assert_eq!(
+            plain.verdicts[&id("test aborts", Some("unfinished"))],
+            Verdict::Ignored
         );
         let gated = ("p".to_owned(), "test gated".to_owned());
         assert!(plain.known.contains(&gated) && !plain.ran.contains(&gated));
@@ -1445,7 +1488,7 @@ mod tests {
         assert_eq!(gated.features, BTreeSet::from(["gated".to_owned()]));
         let inside = id("test gated", Some("inside"));
         assert_eq!(gated.verdicts[&inside], Verdict::Failed);
-        assert_eq!(gated.problems.len(), 1, "{:?}", gated.problems);
-        assert!(gated.problems[0].contains("doctest"));
+        let doctest = gated.problems.iter().any(|p| p.contains("doctest"));
+        assert!(doctest, "{:?}", gated.problems);
     }
 }
