@@ -378,6 +378,10 @@ impl TextBackend for Fontations {
         harfbuzz::shape(self, spec, text, zoom)
     }
 
+    fn family_name(&mut self, spec: &FontSpec) -> Option<String> {
+        Some(self.resolve(spec)?.1.family).filter(|family| !family.is_empty())
+    }
+
     fn shape_run(&mut self, spec: &FontSpec, text: &str, zoom: f32) -> Shaped {
         harfbuzz::shape_run(self, spec, text, zoom)
     }

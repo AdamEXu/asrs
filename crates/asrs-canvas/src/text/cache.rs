@@ -84,6 +84,10 @@ impl<B: TextBackend> TextBackend for Cached<B> {
         self.backend.space_width(font, zoom)
     }
 
+    fn family_name(&mut self, font: &FontSpec) -> Option<String> {
+        self.backend.family_name(font)
+    }
+
     fn metrics(&mut self, font: &FontSpec) -> FontMetrics {
         *self
             .metrics
