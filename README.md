@@ -23,16 +23,17 @@ cargo xtask licenses    # third-party license bundle for release builds
 cargo xtask libm        # build the LGPL sin/cos library asrs loads at runtime
 cargo xtask bundle      # release packages: app, sin/cos library, documentation, licenses
 cargo xtask smoke       # check the packages: install, start, OCR, file types, library swap
+cargo xtask pin         # the upstream commit and versions asrs is a port of
 cargo xtask version     # the version, its numeric forms, and whether a tag matches it
 ```
 
-Building needs a checkout of upstream AdvantageScope at the commit pinned in
-`xtask/src/oracle.rs` in `reference/AdvantageScope` (its icons and tables are read at build
-time). On Linux, GPUI needs the X11, Wayland, xkbcommon, fontconfig, FreeType and Vulkan
-development packages; `.github/workflows/ci.yml` lists them for Ubuntu. It also lists GTK 3 and
-WebKitGTK 4.1, which only `asrs-webview` links: the process that shows the Documentation tab's
-page. Without it (not built, no WebKitGTK, or a Wayland window) the tab links to the online
-documentation instead.
+Building needs a clone of upstream AdvantageScope in `reference/AdvantageScope` (its icons and
+tables are read at build time), at the commit pinned in `parity/pin.toml`, which `cargo xtask
+oracle reference` checks out. On Linux, GPUI needs the X11, Wayland, xkbcommon, fontconfig,
+FreeType and Vulkan development packages; `.github/workflows/ci.yml` lists them for Ubuntu. It
+also lists GTK 3 and WebKitGTK 4.1, which only `asrs-webview` links: the process that shows the
+Documentation tab's page. Without it (not built, no WebKitGTK, or a Wayland window) the tab
+links to the online documentation instead.
 
 ## Packages
 
@@ -68,10 +69,11 @@ asrs has versions of its own, unrelated to upstream's. `version` under `[workspa
 with `-alpha.<n>`, `-beta.<n>` or `-rc.<n>`. A release's tag is `v` and the version, for example
 `v0.1.0-alpha.1`. About, `--version`, crash output and the packages take it from there.
 
-The version of upstream asrs is a port of is `VERSION` in
-`crates/asrs-model/src/build_constants.rs`. Layout files and the state file's name carry it and
-they do not change with asrs's version; parity builds present it in place of asrs's. About and
-`--version` show both: `asrs 0.1.0-alpha.1 (AdvantageScope 27.0.0-alpha-6)`.
+The version of upstream asrs is a port of is in `parity/pin.toml`, with its commit and the
+Electron and emsdk it builds with; `cargo xtask oracle repin <commit>` moves all four
+([oracle/README.md](oracle/README.md#the-pin)). Layout files and the state file's name carry it
+and they do not change with asrs's version; parity builds present it in place of asrs's. About
+and `--version` show both: `asrs 0.1.0-alpha.1 (AdvantageScope 27.0.0-alpha-6)`.
 
 Some fields hold numbers only. `cargo xtask version` prints what they get, with a build number made
 from the pre-release: `alpha.<n>` is n, `beta.<n>` 1000 + n, `rc.<n>` 2000 + n (n from 1 to 999)

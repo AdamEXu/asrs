@@ -1,4 +1,4 @@
-use crate::{Result, cargo, gpui, harness, layout, tables, version};
+use crate::{Result, cargo, gpui, harness, layout, pin, tables, version};
 
 const PARITY_FEATURES: &str = "asrs-ui/parity,asrs-app/parity";
 
@@ -6,6 +6,7 @@ pub fn run() -> Result {
     layout::run()?;
     harness::run(&[])?;
     version::run(&[])?;
+    pin::run(&["--check".to_owned()])?;
     gpui::verify_vendor()?;
     gpui::check_features()?;
     tables::run(&["units".to_owned(), "--check".to_owned()])?;

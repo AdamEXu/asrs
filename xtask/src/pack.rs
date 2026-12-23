@@ -6,6 +6,7 @@ use asrs_parity::json::{self, Json};
 
 use crate::Result;
 use crate::oracle::{self, Paths};
+use crate::pin::Pin;
 
 const PACK_FORMAT: f64 = 1.0;
 const PACK_INFO: &str = "asrs-oracle-pack.json";
@@ -37,8 +38,8 @@ pub(crate) fn pack(paths: &Paths, args: &[String]) -> Result {
         ("format", Json::Number(PACK_FORMAT)),
         ("upstreamCommit", Json::string(&install.upstream_commit)),
         ("upstreamVersion", Json::string(&install.upstream_version)),
-        ("electron", Json::string(oracle::ELECTRON_VERSION)),
-        ("emsdk", Json::string(oracle::EMSDK_VERSION)),
+        ("electron", Json::string(&install.electron)),
+        ("emsdk", Json::string(&paths.pin.emsdk)),
         ("packedOn", Json::string(&oracle::host_tag())),
     ])
     .to_pretty()
@@ -133,7 +134,7 @@ pub(crate) fn setup_from_pack(paths: &Paths, file: &Path, force: bool) -> Result
         let decoder = zstd::stream::Decoder::new(reader).map_err(|e| format!("zstd: {e}"))?;
         Ok(tar::Archive::new(decoder))
     };
-    check_pack_info(&mut open()?, file)?;
+    check_pack_info(&mut open()?, file, &paths.pin)?;
 
     fs::create_dir_all(&paths.out).map_err(|e| format!("{}: {e}", paths.out.display()))?;
     let _ = fs::remove_file(&paths.install);
@@ -181,7 +182,7 @@ pub(crate) fn setup_from_pack(paths: &Paths, file: &Path, force: bool) -> Result
     oracle::finish_setup(paths, force, "pack")
 }
 
-fn check_pack_info<R: Read>(archive: &mut tar::Archive<R>, file: &Path) -> Result {
+fn check_pack_info<R: Read>(archive: &mut tar::Archive<R>, file: &Path, pin: &Pin) -> Result {
     let bad = |why: String| format!("{} is not a usable oracle pack: {why}", file.display());
     let mut entries = archive.entries().map_err(|e| bad(e.to_string()))?;
     let mut first = entries
@@ -205,15 +206,13 @@ fn check_pack_info<R: Read>(archive: &mut tar::Archive<R>, file: &Path) -> Resul
     if info.get("format").and_then(Json::as_f64) != Some(PACK_FORMAT) {
         return Err(bad(format!("unsupported format, expected {PACK_FORMAT}")));
     }
-    if field("upstreamCommit") != oracle::UPSTREAM_COMMIT
-        || field("electron") != oracle::ELECTRON_VERSION
-    {
+    if field("upstreamCommit") != pin.commit || field("electron") != pin.electron {
         return Err(bad(format!(
-            "it holds upstream {} with Electron {}, but xtask pins {} with Electron {}",
+            "it holds upstream {} with Electron {}, but parity/pin.toml pins {} with Electron {}",
             field("upstreamCommit"),
             field("electron"),
-            oracle::UPSTREAM_COMMIT,
-            oracle::ELECTRON_VERSION
+            pin.commit,
+            pin.electron
         )));
     }
     eprintln!(

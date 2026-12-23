@@ -48,8 +48,9 @@ pub const DISTRIBUTION: Distribution = if cfg!(feature = "wpilib") {
 
 pub const IS_LITE: bool = matches!(DISTRIBUTION, Distribution::Lite | Distribution::LiteDs);
 
-/// `package.json` `version`, which is also `app.getVersion()` in a packaged build.
-pub const VERSION: &str = "27.0.0-alpha-6";
+/// `package.json` `version`, which is also `app.getVersion()` in a packaged build. The build
+/// script reads it from `parity/pin.toml`.
+pub const VERSION: &str = env!("ASRS_UPSTREAM_VERSION");
 
 pub const LITE_VERSION: &str = VERSION;
 

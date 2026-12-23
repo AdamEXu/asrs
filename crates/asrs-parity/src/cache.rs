@@ -34,7 +34,7 @@ pub fn cache_dir() -> (PathBuf, String) {
 
 /// The checkout that owns the git directory, so a linked worktree (whose own `target` may point
 /// anywhere) shares the main checkout's cache.
-fn main_checkout(root: &Path) -> Option<PathBuf> {
+pub fn main_checkout(root: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
     if dot_git.is_dir() {
         return Some(root.to_path_buf());
