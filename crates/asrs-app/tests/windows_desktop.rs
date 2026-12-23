@@ -22,15 +22,42 @@ mod list_look;
 
 #[cfg(windows)]
 mod desktop {
+    #![allow(unsafe_code)]
+
     use std::cell::{Cell, RefCell};
+    use std::ffi::{OsStr, OsString};
     use std::io::{BufRead, BufReader, Write as _};
+    use std::mem::size_of;
     use std::net::{TcpListener, TcpStream};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::panic::AssertUnwindSafe;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
     use std::rc::Rc;
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use ::windows::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
+    };
+    use ::windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use ::windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        SearchPathW,
+    };
+    use ::windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use ::windows::Win32::System::Threading::{
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
+        WaitForSingleObject,
+    };
+    use ::windows::core::{Error, PCWSTR, PWSTR, w};
     use asrs_app::main_process;
     use asrs_app::menus::accelerator::Accelerator;
     use asrs_app::scenario;
@@ -56,6 +83,7 @@ mod desktop {
     use asrs_ui::selection::colors::ForcedActive;
     use asrs_ui::theme::ThemeSource;
     use asrs_ui::tooltip;
+    use futures_util::FutureExt as _;
 
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_CAPTION: u32 = 0x00c0_0000;
@@ -206,8 +234,304 @@ app.whenReady().then(() => {
         package.join("dist").join(rel.trim())
     }
 
+    struct KernelHandle(HANDLE);
+
+    impl Drop for KernelHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    struct ExitStatus(u32);
+
+    impl ExitStatus {
+        fn success(&self) -> bool {
+            self.0 == 0
+        }
+    }
+
+    impl std::fmt::Display for ExitStatus {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "exit status: {}", self.0)
+        }
+    }
+
+    struct ChildProcess {
+        process: KernelHandle,
+        thread: KernelHandle,
+        job: KernelHandle,
+        id: u32,
+        exit_code: Option<u32>,
+    }
+
+    impl ChildProcess {
+        fn id(&self) -> u32 {
+            self.id
+        }
+
+        fn kill(&mut self) -> ::windows::core::Result<()> {
+            unsafe { TerminateJobObject(self.job.0, 1) }
+        }
+
+        fn wait(&mut self) -> ::windows::core::Result<ExitStatus> {
+            if let Some(code) = self.exit_code {
+                return Ok(ExitStatus(code));
+            }
+            let waited = unsafe { WaitForSingleObject(self.process.0, INFINITE) };
+            if waited != WAIT_OBJECT_0 {
+                return Err(Error::from_thread());
+            }
+            let mut code = 0;
+            unsafe { GetExitCodeProcess(self.process.0, &mut code)? };
+            self.exit_code = Some(code);
+            Ok(ExitStatus(code))
+        }
+    }
+
+    impl Drop for ChildProcess {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = TerminateJobObject(self.job.0, 1);
+                if self.exit_code.is_none() {
+                    let _ = WaitForSingleObject(self.process.0, 5000);
+                }
+            }
+        }
+    }
+
+    fn job_object() -> ::windows::core::Result<KernelHandle> {
+        let job = unsafe { CreateJobObjectW(None, PCWSTR::null())? };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )?;
+        }
+        Ok(KernelHandle(job))
+    }
+
+    fn inheritable_nul(access: u32) -> ::windows::core::Result<KernelHandle> {
+        let security = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            bInheritHandle: true.into(),
+            ..Default::default()
+        };
+        let handle = unsafe {
+            CreateFileW(
+                w!("\\\\.\\NUL"),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                Some(&raw const security),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )?
+        };
+        Ok(KernelHandle(handle))
+    }
+
+    struct AttributeList {
+        _buffer: Vec<u8>,
+        list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    }
+
+    impl AttributeList {
+        fn handle_list(handles: &[HANDLE]) -> ::windows::core::Result<Self> {
+            let mut size = 0;
+            unsafe {
+                let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+            }
+            let mut buffer = vec![0; size];
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
+            unsafe {
+                InitializeProcThreadAttributeList(Some(list), 1, None, &mut size)?;
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    Some(handles.as_ptr().cast()),
+                    size_of_val(handles),
+                    None,
+                    None,
+                )?;
+            }
+            Ok(Self {
+                _buffer: buffer,
+                list,
+            })
+        }
+    }
+
+    impl Drop for AttributeList {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteProcThreadAttributeList(self.list);
+            }
+        }
+    }
+
+    fn push_quoted(line: &mut Vec<u16>, argument: &OsStr) {
+        const BACKSLASH: u16 = b'\\' as u16;
+        const QUOTE: u16 = b'"' as u16;
+        line.push(QUOTE);
+        let mut slashes = 0;
+        for unit in argument.encode_wide() {
+            if unit == BACKSLASH {
+                slashes += 1;
+                continue;
+            }
+            let count = if unit == QUOTE {
+                slashes * 2 + 1
+            } else {
+                slashes
+            };
+            line.extend(std::iter::repeat_n(BACKSLASH, count));
+            slashes = 0;
+            line.push(unit);
+        }
+        line.extend(std::iter::repeat_n(BACKSLASH, slashes * 2));
+        line.push(QUOTE);
+    }
+
+    fn command_line(program: &OsStr, arguments: &[OsString]) -> Vec<u16> {
+        let mut line = Vec::new();
+        push_quoted(&mut line, program);
+        for argument in arguments {
+            line.push(b' ' as u16);
+            push_quoted(&mut line, argument);
+        }
+        line.push(0);
+        line
+    }
+
+    fn wide(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain([0]).collect()
+    }
+
+    fn resolve_program(program: &OsStr) -> OsString {
+        if Path::new(program).components().count() != 1 {
+            return program.to_os_string();
+        }
+        let file = wide(program);
+        let extension = wide(OsStr::new(".exe"));
+        unsafe {
+            let needed = SearchPathW(
+                PCWSTR::null(),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(extension.as_ptr()),
+                None,
+                None,
+            );
+            if needed == 0 {
+                return program.to_os_string();
+            }
+            let mut found = vec![0; needed as usize];
+            let length = SearchPathW(
+                PCWSTR::null(),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(extension.as_ptr()),
+                Some(&mut found),
+                None,
+            ) as usize;
+            if length == 0 || length >= found.len() {
+                return program.to_os_string();
+            }
+            found.truncate(length);
+            OsString::from_wide(&found)
+        }
+    }
+
+    fn environment_without(names: &[&str]) -> Vec<u16> {
+        let mut variables: Vec<_> = std::env::vars_os()
+            .filter(|(key, _)| {
+                !names
+                    .iter()
+                    .any(|name| key.to_string_lossy().eq_ignore_ascii_case(name))
+            })
+            .collect();
+        variables.sort_by_key(|(key, _)| key.to_string_lossy().to_lowercase());
+        let mut block = Vec::new();
+        for (key, value) in variables {
+            block.extend(key.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(value.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn spawn_isolated(
+        program: &OsStr,
+        arguments: &[OsString],
+        env_remove: &[&str],
+    ) -> ::windows::core::Result<ChildProcess> {
+        let job = job_object()?;
+        let input = inheritable_nul(GENERIC_READ.0)?;
+        let output = inheritable_nul(GENERIC_WRITE.0)?;
+        let error = inheritable_nul(GENERIC_WRITE.0)?;
+        let inherited = [input.0, output.0, error.0];
+        let attributes = AttributeList::handle_list(&inherited)?;
+        let startup = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: size_of::<STARTUPINFOEXW>() as u32,
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: input.0,
+                hStdOutput: output.0,
+                hStdError: error.0,
+                ..Default::default()
+            },
+            lpAttributeList: attributes.list,
+        };
+        let program = resolve_program(program);
+        let application = wide(&program);
+        let mut command = command_line(&program, arguments);
+        let environment = environment_without(env_remove);
+        let mut information = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessW(
+                PCWSTR(application.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                true,
+                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                Some(environment.as_ptr().cast()),
+                PCWSTR::null(),
+                (&raw const startup).cast::<STARTUPINFOW>(),
+                &raw mut information,
+            )?;
+        }
+        let process = KernelHandle(information.hProcess);
+        let thread = KernelHandle(information.hThread);
+        if let Err(error) = unsafe { AssignProcessToJobObject(job.0, process.0) } {
+            unsafe {
+                let _ = TerminateProcess(process.0, 1);
+                let _ = WaitForSingleObject(process.0, 5000);
+            }
+            return Err(error);
+        }
+        let child = ChildProcess {
+            process,
+            thread,
+            job,
+            id: information.dwProcessId,
+            exit_code: None,
+        };
+        if unsafe { ResumeThread(child.thread.0) } == u32::MAX {
+            return Err(Error::from_thread());
+        }
+        Ok(child)
+    }
+
     pub(crate) struct Electron {
-        child: RefCell<Child>,
+        child: RefCell<ChildProcess>,
         socket: RefCell<TcpStream>,
         lines: mpsc::Receiver<String>,
     }
@@ -220,16 +544,16 @@ app.whenReady().then(() => {
             std::fs::write(dir.join("main.js"), ELECTRON_MAIN).expect("main.js");
             let listener = TcpListener::bind("127.0.0.1:0").expect("port");
             let port = listener.local_addr().expect("port").port();
-            let child = Command::new(electron_binary())
-                .args(["--force-device-scale-factor=1"])
-                .arg(format!("--user-data-dir={}", dir.join("data").display()))
-                .arg(dir.join("main.js"))
-                .arg(port.to_string())
-                .env_remove("ELECTRON_RUN_AS_NODE")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+            let program = electron_binary();
+            let mut user_data = OsString::from("--user-data-dir=");
+            user_data.push(dir.join("data"));
+            let arguments = [
+                OsString::from("--force-device-scale-factor=1"),
+                user_data,
+                dir.join("main.js").into_os_string(),
+                OsString::from(port.to_string()),
+            ];
+            let child = spawn_isolated(program.as_os_str(), &arguments, &["ELECTRON_RUN_AS_NODE"])
                 .expect("Electron");
             let (socket, _) = listener.accept().expect("Electron's connection");
             let replies = BufReader::new(socket.try_clone().expect("socket"));
@@ -338,6 +662,7 @@ app.whenReady().then(() => {
     pub(crate) struct Report {
         failed: Vec<String>,
         passed: usize,
+        skipped: usize,
     }
 
     impl Report {
@@ -348,6 +673,21 @@ app.whenReady().then(() => {
             } else {
                 self.failed.push(name.to_owned());
             }
+        }
+
+        pub(crate) fn skip(&mut self, name: &str, detail: impl std::fmt::Display) {
+            println!("SKIP {name}: {detail}");
+            self.skipped += 1;
+        }
+
+        fn summary(&self) {
+            println!(
+                "windows desktop: {} passed, {} failed, {} skipped, failures {:?}",
+                self.passed,
+                self.failed.len(),
+                self.skipped,
+                self.failed
+            );
         }
     }
 
@@ -1626,11 +1966,11 @@ app.whenReady().then(() => {
     /// scenario mode makes of the same page.
     async fn own_window(cx: &mut AsyncApp, report: &mut Report) {
         let out = std::env::temp_dir().join(format!("asrs-own-window-{}", std::process::id()));
-        let status = Command::new(std::env::current_exe().expect("test binary"))
-            .arg("--capture")
-            .arg(&out)
-            .status()
-            .expect("the capture process");
+        let program = std::env::current_exe().expect("test binary");
+        let arguments = [OsString::from("--capture"), out.clone().into_os_string()];
+        let mut capture =
+            spawn_isolated(program.as_os_str(), &arguments, &[]).expect("the capture process");
+        let status = capture.wait().expect("the capture process");
         report.check("the scenario runs", status.success(), status);
         cx.update(|cx| {
             cx.set_global(ThemeSource::Light);
@@ -1727,68 +2067,87 @@ app.whenReady().then(() => {
         scenario::run(&args.map(str::to_owned)).unwrap_or_else(|e| panic!("{e}"));
     }
 
+    async fn run_checks(cx: &mut AsyncApp, report: &mut Report) {
+        let electron = Electron::start();
+        let version = electron.reply(cx, "ready ").await;
+        report.check("Electron is upstream's", version == "39.2.7", &version);
+        let only = std::env::var("ASRS_DESKTOP_ONLY").ok();
+        let only_touch = only.as_deref() == Some("touch");
+        let only_lists = only.as_deref() == Some("list-look");
+        let only_tooltips = only.as_deref() == Some("tooltips");
+        if only_lists {
+            let place = asrs_ui::gpui::Bounds::new(
+                asrs_ui::gpui::point(px(2600.0), px(1500.0)),
+                size(px(100.0), px(100.0)),
+            );
+            let options = asrs_ui::gpui::WindowOptions {
+                window_bounds: Some(asrs_ui::gpui::WindowBounds::Windowed(place)),
+                ..Default::default()
+            };
+            cx.update(|cx| cx.open_window(options, blank))
+                .expect("a window that keeps the app running");
+            list_look(cx, &electron, report).await;
+        } else if only_tooltips {
+            cx.update(|cx| windows::open_hub(cx, None, blank))
+                .expect("hub");
+            sleep(cx, 1500).await;
+            tooltips(cx, &electron, report, true).await;
+            tooltips(cx, &electron, report, false).await;
+        } else if !only_touch {
+            let (hub, hub_view) = cx
+                .update(|cx| windows::open_hub(cx, None, blank))
+                .expect("hub");
+            sleep(cx, 1500).await;
+            captions(cx, &electron, report).await;
+            menus(cx, report, hub).await;
+            lists(cx, &electron, report, (hub, &hub_view)).await;
+            list_look(cx, &electron, report).await;
+            accelerators(cx, report, hub).await;
+            wheel(cx, &electron, report).await;
+            aspects(cx, &electron, report).await;
+            sizes(cx, &electron, report, hub).await;
+            states(cx, &electron, report).await;
+            tooltips(cx, &electron, report, true).await;
+            tooltips(cx, &electron, report, false).await;
+        }
+        if !only_lists && !only_tooltips {
+            crate::touch::run(cx, &electron, report).await;
+        }
+        drop(electron);
+        if !only_touch && !only_lists && !only_tooltips {
+            own_window(cx, report).await;
+        }
+    }
+
+    fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+        if let Some(text) = panic.downcast_ref::<&str>() {
+            (*text).to_owned()
+        } else if let Some(text) = panic.downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "unknown panic".to_owned()
+        }
+    }
+
     pub fn run() {
         asrs_ui::gpui::application().run(|cx: &mut App| {
             asrs_ui::init(cx);
             windows::init(cx);
             asrs_ui::scroll::use_system_style(cx);
             cx.spawn(async move |cx| {
-                let electron = Electron::start();
-                let version = electron.reply(cx, "ready ").await;
                 let mut report = Report::default();
-                report.check("Electron is upstream's", version == "39.2.7", &version);
-                let only = std::env::var("ASRS_DESKTOP_ONLY").ok();
-                let only_touch = only.as_deref() == Some("touch");
-                let only_lists = only.as_deref() == Some("list-look");
-                let only_tooltips = only.as_deref() == Some("tooltips");
-                if only_lists {
-                    let place = asrs_ui::gpui::Bounds::new(
-                        asrs_ui::gpui::point(px(2600.0), px(1500.0)),
-                        size(px(100.0), px(100.0)),
+                let outcome = AssertUnwindSafe(run_checks(cx, &mut report))
+                    .catch_unwind()
+                    .await;
+                if let Err(panic) = outcome {
+                    report.check(
+                        "the desktop checks complete",
+                        false,
+                        panic_text(panic.as_ref()),
                     );
-                    let options = asrs_ui::gpui::WindowOptions {
-                        window_bounds: Some(asrs_ui::gpui::WindowBounds::Windowed(place)),
-                        ..Default::default()
-                    };
-                    cx.update(|cx| cx.open_window(options, blank))
-                        .expect("a window that keeps the app running");
-                    list_look(cx, &electron, &mut report).await;
-                } else if only_tooltips {
-                    cx.update(|cx| windows::open_hub(cx, None, blank))
-                        .expect("hub");
-                    sleep(cx, 1500).await;
-                    tooltips(cx, &electron, &mut report, true).await;
-                    tooltips(cx, &electron, &mut report, false).await;
-                } else if !only_touch {
-                    let (hub, hub_view) = cx
-                        .update(|cx| windows::open_hub(cx, None, blank))
-                        .expect("hub");
-                    sleep(cx, 1500).await;
-                    captions(cx, &electron, &mut report).await;
-                    menus(cx, &mut report, hub).await;
-                    lists(cx, &electron, &mut report, (hub, &hub_view)).await;
-                    list_look(cx, &electron, &mut report).await;
-                    accelerators(cx, &mut report, hub).await;
-                    wheel(cx, &electron, &mut report).await;
-                    aspects(cx, &electron, &mut report).await;
-                    sizes(cx, &electron, &mut report, hub).await;
-                    states(cx, &electron, &mut report).await;
-                    tooltips(cx, &electron, &mut report, true).await;
-                    tooltips(cx, &electron, &mut report, false).await;
                 }
-                if !only_lists && !only_tooltips {
-                    crate::touch::run(cx, &electron, &mut report).await;
-                }
-                drop(electron);
-                if !only_touch && !only_lists && !only_tooltips {
-                    own_window(cx, &mut report).await;
-                }
-                println!(
-                    "windows desktop: {} passed, {} failed {:?}",
-                    report.passed,
-                    report.failed.len(),
-                    report.failed
-                );
+                report.summary();
+                let _ = std::io::stdout().flush();
                 std::process::exit(i32::from(!report.failed.is_empty()));
             })
             .detach();
@@ -1798,10 +2157,11 @@ app.whenReady().then(() => {
 
 fn main() {
     if asrs_parity::ci::skip_in_ci("windows desktop", "a desktop and the oracle's Electron") {
+        println!("windows desktop: 0 passed, 0 failed, 1 skipped, failures []");
         return;
     }
     #[cfg(not(windows))]
-    println!("windows desktop: skipped on this platform");
+    println!("windows desktop: 0 passed, 0 failed, 1 skipped, failures []");
     #[cfg(windows)]
     {
         let args: Vec<String> = std::env::args().collect();

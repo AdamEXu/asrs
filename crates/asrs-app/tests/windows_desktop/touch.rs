@@ -455,11 +455,14 @@ pub async fn run(cx: &mut AsyncApp, electron: &Electron, report: &mut Report) {
     let coast = hub.table_top(cx) - before - 200.0;
     let flick = "touch: a flick flings the table on as far as Chromium";
     if stalled >= MOVE_STOPPED {
-        println!(
-            "SKIP {flick}: the UI thread stalled {stalled:?} during the flick, and Chromium's \
-             tracker treats a finger as stopped after {MOVE_STOPPED:?} without a move; \
-             coasted {coast}, Chromium {}",
-            theirs.coast
+        report.skip(
+            flick,
+            format!(
+                "the UI thread stalled {stalled:?} during the flick, and Chromium's tracker \
+                 treats a finger as stopped after {MOVE_STOPPED:?} without a move; coasted \
+                 {coast}, Chromium {}",
+                theirs.coast
+            ),
         );
     } else {
         report.check(
