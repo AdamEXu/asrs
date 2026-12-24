@@ -17,6 +17,7 @@ mod harness;
 mod historical;
 mod host;
 mod layout;
+mod ledger;
 mod libm;
 mod licenses;
 mod mutate;
@@ -45,6 +46,7 @@ const USAGE: &str = "usage: cargo xtask <command>
 commands:
   app       Electron scenario driver: run upstream on parity/scenarios, compare, normalize (see `cargo xtask app`)
   check     layout rules, harness strictness, gpui vendor and features, rustfmt, clippy, tests
+  test      cargo test, held to a ledger of the tests that must fail (see `cargo xtask test help`)
   layout    crate dependency and lint opt-out rules only
   harness   strictness lint over replay harnesses only (see `cargo xtask harness help`)
   assets    copy upstream assets into assets/
@@ -75,6 +77,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("app") => app::run(&args[1..]),
         Some("check") => check::run(),
+        Some("test") => ledger::run(&args[1..]),
         Some("layout") => layout::run(),
         Some("harness") => harness::run(&args[1..]),
         Some("assets") => assets::run(),

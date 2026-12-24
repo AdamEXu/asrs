@@ -7,6 +7,7 @@ use asrs_parity::json::{self, Json};
 use asrs_parity::pixel::{self, Stats};
 use asrs_parity::vectors as parity_vectors;
 
+use crate::ledger::{self, Captures, Ledger, Shot};
 use crate::oracle::{self, Paths};
 use crate::{Result, cargo, host};
 
@@ -29,10 +30,12 @@ commands:
   measure [--check]     write parity/vectors/canvas/measure-<os>.jsonl.zst
   scenes                write parity/vectors/canvas/scenes-<os>/: the display lists and CPU
                         references of the text scenes `asrs-cli` tests against on that platform
-  diff <port dir> [<scene>...]
+  diff <port dir> [<scene>...] [--ledger <file>]
                         gate <port dir>/<scene>.png (straight RGBA, like getImageData) against the
-                        references; writes <port dir>/report.json and diff/<scene>.png
-  run <program> [<arg>...] [-- <scene>...]
+                        references; writes <port dir>/report.json and diff/<scene>.png. With
+                        --ledger the scenes it lists must fail and all others pass (see `cargo
+                        xtask test help`)
+  run [--ledger <file>] <program> [<arg>...] [-- <scene>...]
                         run `<program> <arg>... <scenes dir> <port dir> [<scene>...]`, then diff
   stable                regenerate the references and the LUTs twice from scratch and require
                         identical bytes, and the LUTs to equal the committed ones, as must the DOM
@@ -65,11 +68,16 @@ pub fn run(args: &[String]) -> Result {
         Some("dom") => dom(&paths, check),
         Some("measure") => measure(&paths, check),
         Some("scenes") => pin_scenes(&paths),
-        Some("diff") => match rest.split_first() {
-            Some((port, scenes)) => diff(&reference_dir(&paths), Path::new(port), scenes),
-            None => Err(USAGE.to_owned()),
-        },
-        Some("run") => run_port(&paths, rest),
+        Some("diff") => {
+            let (ledger, rest) = ledger::take_ledger(rest)?;
+            let (port, scenes) = rest.split_first().ok_or(USAGE)?;
+            let reference = reference_dir(&paths);
+            diff(&reference, Path::new(port), scenes, ledger.as_ref())
+        }
+        Some("run") => {
+            let (ledger, rest) = ledger::take_ledger(rest)?;
+            run_port(&paths, &rest, ledger.as_ref())
+        }
         Some("stable") => stable(&paths),
         Some("heatmap") => heatmap(&paths),
         Some("list") => electron(&paths, &["list".to_owned()]),
@@ -848,7 +856,7 @@ fn gate(
     failures
 }
 
-pub(crate) fn diff(reference: &Path, port: &Path, wanted: &[String]) -> Result {
+fn diff(reference: &Path, port: &Path, wanted: &[String], ledger: Option<&Ledger>) -> Result {
     let names = scene_names(reference, wanted)?;
     let rule = reference_gpu_rule(reference)?;
     let diff_dir = port.join("diff");
@@ -856,6 +864,7 @@ pub(crate) fn diff(reference: &Path, port: &Path, wanted: &[String]) -> Result {
     let mut rows = Vec::new();
     let mut failed = Vec::new();
     let mut reported = Vec::new();
+    let mut results = Vec::new();
     eprintln!(
         "{:<24} {:>9} {:>6} {:>4} | {:>9} {:>9} | result",
         "scene", "vs cpu %", "blob", "ch", "vs gpu %", "cpu-gpu %"
@@ -887,6 +896,7 @@ pub(crate) fn diff(reference: &Path, port: &Path, wanted: &[String]) -> Result {
             Err(e) => {
                 eprintln!("{name:<24} {e} | FAIL");
                 failed.push(name.clone());
+                results.push((Shot::scene(&name, None), false));
                 rows.push(Json::object([
                     ("scene", Json::string(&name)),
                     ("pass", Json::Bool(false)),
@@ -925,6 +935,7 @@ pub(crate) fn diff(reference: &Path, port: &Path, wanted: &[String]) -> Result {
                 (false, _) => format!("FAIL: {}", failures.join("; ")),
             }
         );
+        results.push((Shot::scene(&name, None), failures.is_empty()));
         if !failures.is_empty() {
             failed.push(name.clone());
         }
@@ -956,6 +967,19 @@ pub(crate) fn diff(reference: &Path, port: &Path, wanted: &[String]) -> Result {
             reported.len()
         );
     }
+    if let Some(ledger) = ledger {
+        let captures = Captures {
+            suite: "canvas",
+            platform: platform(),
+            results: &results,
+            covers: &|shot| wanted.is_empty() || wanted.contains(&shot.scenario),
+            exists: &|shot| {
+                let scene = format!("scenes/{}.json", shot.scenario);
+                reference.join(scene).is_file()
+            },
+        };
+        return ledger::check_captures(ledger, &captures);
+    }
     if failed.is_empty() {
         eprintln!("canvas: every scene within its gate");
         Ok(())
@@ -968,7 +992,7 @@ pub(crate) fn diff(reference: &Path, port: &Path, wanted: &[String]) -> Result {
     }
 }
 
-fn run_port(paths: &Paths, args: &[String]) -> Result {
+fn run_port(paths: &Paths, args: &[String], ledger: Option<&Ledger>) -> Result {
     let (program, scenes) = match args.iter().position(|a| a == "--") {
         Some(i) => (&args[..i], &args[i + 1..]),
         None => (args, &[][..]),
@@ -995,7 +1019,7 @@ fn run_port(paths: &Paths, args: &[String]) -> Result {
     if !status.success() {
         return Err(format!("{exe} failed ({status})"));
     }
-    diff(&ref_dir, &port, scenes)
+    diff(&ref_dir, &port, scenes, ledger)
 }
 
 const HEATMAP_MAX_CHANNEL: u8 = 1;
@@ -1262,6 +1286,16 @@ mod tests {
     /// A scene whose GPU canvas is `gpu_off` pixels from its CPU canvas, and a port `off` pixels
     /// from the latter.
     fn diff_scene(name: &str, canvas: &str, gpu_off: usize, off: usize) -> (Result, Json) {
+        diff_with(name, canvas, gpu_off, off, None)
+    }
+
+    fn diff_with(
+        name: &str,
+        canvas: &str,
+        gpu_off: usize,
+        off: usize,
+        ledger: Option<&Ledger>,
+    ) -> (Result, Json) {
         let dir = std::env::temp_dir().join(format!("asrs-canvas-{name}-{}", std::process::id()));
         let (reference, port) = (dir.join("ref-dir"), dir.join("port"));
         let info = Json::object([
@@ -1288,7 +1322,7 @@ mod tests {
             image.data[i * 8..i * 8 + 3].fill(0);
         }
         pixel::write_png(&port.join("s.png"), &image).unwrap();
-        let result = diff(&reference, &port, &[]);
+        let result = diff(&reference, &port, &[], ledger);
         let report = read_json(&port.join("report.json")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         (result, report)
@@ -1319,6 +1353,25 @@ mod tests {
         let (cpu_gate, _) = diff_scene("software-cpu", "unavailable_software", 0, 30);
         assert!(cpu_gate.is_err());
         assert!(diff_scene("exact", "enabled", 0, 0).0.is_ok());
+    }
+
+    #[test]
+    fn a_ledger_holds_scenes_both_ways() {
+        let entry = |scene: &str| {
+            let os = platform();
+            let ledger = format!(
+                "[[capture]]\nunit = \"U\"\nsuite = \"canvas\"\nscenario = \"{scene}\"\nplatform = \"{os}\""
+            );
+            Ledger::parse(&ledger).unwrap()
+        };
+        let check = |name: &str, off: usize, ledger: &Ledger| {
+            diff_with(name, "enabled", 0, off, Some(ledger)).0
+        };
+        assert!(check("ledger-listed", 10, &entry("s")).is_ok());
+        assert!(check("ledger-unlisted", 10, &Ledger::default()).is_err());
+        assert!(check("ledger-passing", 0, &entry("s")).is_err());
+        assert!(check("ledger-clean", 0, &Ledger::default()).is_ok());
+        assert!(check("ledger-typo", 0, &entry("t")).is_err());
     }
 
     #[test]

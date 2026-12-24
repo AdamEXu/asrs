@@ -7,6 +7,7 @@ use asrs_parity::pixel::{self, Rgba};
 use asrs_parity::vectors as parity_vectors;
 
 use crate::canvas::{platform, read_json, write};
+use crate::ledger::{self, Captures, Ledger, Shot};
 use crate::oracle::{self, Paths};
 use crate::pixel::antialias;
 use crate::pixel::gates::TextInk;
@@ -23,12 +24,14 @@ commands:
   ref                capture the references (scenes/, ref/<scene>@<n>x.{png,json})
   boxes [--check]    write parity/vectors/text/boxes-<os>.jsonl.zst: every light-scene box with
                      its DOM border box and text client rects, at 1x and 2x
-  run                render the scenes with asrs-ui (example text_scenes, parity feature) into
+  run [--ledger <file>]
+                     render the scenes with asrs-ui (example text_scenes, parity feature) into
                      port/ and gate every capture: shrink-to-fit box sizes within 0.05 px
                      (1 px for the user agent control font), box
                      and glyph-run edges within 1 px, at most 6 % pixelmatch (YIQ 0.1) inside
                      the text regions (DOM text rects dilated 2 px), and each text rect LCD or
-                     grayscale as the reference has it
+                     grayscale as the reference has it. With --ledger the captures it lists must
+                     fail and all others pass (see `cargo xtask test help`)
   scroll             the 10k-row virtual list test in release: cache bounded while every row
                      scrolls past, draw p95 within one 60 Hz frame";
 
@@ -48,7 +51,10 @@ pub fn run(args: &[String]) -> Result {
     match args.first().map(String::as_str) {
         Some("ref") => reference(&paths),
         Some("boxes") => boxes(&paths, check),
-        Some("run") => run_port(&paths),
+        Some("run") => {
+            let (ledger, _) = ledger::take_ledger(args)?;
+            run_port(&paths, ledger.as_ref())
+        }
         Some("scroll") => cargo(&[
             "test",
             "--release",
@@ -406,7 +412,7 @@ fn hex_color(css: &str) -> Option<[u8; 3]> {
     (css.len() == 7).then_some([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8])
 }
 
-fn run_port(paths: &Paths) -> Result {
+fn run_port(paths: &Paths, ledger: Option<&Ledger>) -> Result {
     let dir = ensure_reference(paths)?;
     let port = dir.join("port");
     if port.exists() {
@@ -433,6 +439,7 @@ fn run_port(paths: &Paths) -> Result {
         "text_scenes",
     )?;
     let mut failed = Vec::new();
+    let mut results = Vec::new();
     eprintln!(
         "{:<24} {:>8} {:>8} {:>9} {:>9} {:>6} {:>5} {:>5} {:>5} | result",
         "capture", "size err", "UA err", "text %", "whole %", "blob", "lcd", "gray", "none"
@@ -526,10 +533,22 @@ fn run_port(paths: &Paths) -> Result {
                     format!("FAIL: {}", gates.failures.join("; "))
                 }
             );
+            let shot = Shot::scene(&name, scale.parse().ok());
+            results.push((shot, gates.failures.is_empty()));
             if !gates.failures.is_empty() {
                 failed.push(capture);
             }
         }
+    }
+    if let Some(ledger) = ledger {
+        let captures = Captures {
+            suite: "text",
+            platform: platform(),
+            results: &results,
+            covers: &|_| true,
+            exists: &|_| false,
+        };
+        return ledger::check_captures(ledger, &captures);
     }
     if failed.is_empty() {
         eprintln!("text: every capture within its gates");
